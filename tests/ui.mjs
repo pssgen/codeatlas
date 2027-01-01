@@ -33,7 +33,7 @@ const press = async (key, code = key) => { for (const type of ["keyDown", "keyUp
 // real mouse events, because menus and tabs do not react to synthetic clicks
 const click = async (sel, name) => {
   await until(`!!(${find(sel, name)})`, `${sel} ${name ?? ""}`)
-  const p = await js(`(()=>{const e=${find(sel, name)};e.scrollIntoView({block:'center'});const r=e.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()`)
+  const p = await js(`(()=>{const e=${find(sel, name)};e.scrollIntoView({block:'nearest'});const r=e.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()`)
   for (const type of ["mousePressed", "mouseReleased"]) await cdp("Input.dispatchMouseEvent", { type, ...p, button: "left", clickCount: 1 })
 }
 const find = (sel, name) => `[...document.querySelectorAll(${JSON.stringify(sel)})].filter(e=>e.offsetParent!==null||e.getClientRects().length).find(e=>${name ? `(e.innerText||e.ariaLabel||'').trim().includes(${JSON.stringify(name)})||(e.ariaLabel||'').includes(${JSON.stringify(name)})` : "true"})`
