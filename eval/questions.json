@@ -1,0 +1,48 @@
+{
+ "flask": [
+  ["How does an incoming WSGI request get turned into a response?", ["Flask.wsgi_app", "Flask.full_dispatch_request", "Flask.dispatch_request"]],
+  ["Where is the session cookie signed and loaded?", ["SecureCookieSessionInterface.open_session", "SecureCookieSessionInterface.get_signing_serializer", "SecureCookieSessionInterface"]],
+  ["How are return values from view functions converted into response objects?", ["Flask.make_response"]],
+  ["What picks the handler when an exception is raised inside a view?", ["Flask.handle_user_exception", "App._find_error_handler", "Flask.handle_exception"]],
+  ["Where does the CLI discover the application object?", ["locate_app", "find_best_app", "ScriptInfo.load_app", "find_app_by_string"]],
+  ["How are environment variables from dotenv files loaded?", ["load_dotenv"]],
+  ["Which code reads configuration values from prefixed environment variables?", ["Config.from_prefixed_env"]],
+  ["How do blueprints register their routes on the app?", ["Blueprint.register", "BlueprintSetupState.add_url_rule", "Blueprint.add_url_rule"]],
+  ["What runs the functions registered to execute before each request?", ["Flask.preprocess_request"]],
+  ["How does streaming keep the request context alive in a generator?", ["stream_with_context"]],
+  ["How are datetimes and UUIDs serialized to JSON?", ["_default", "DefaultJSONProvider"]],
+  ["How does the test client let you modify the session?", ["FlaskClient.session_transaction"]],
+  ["Where are class-based views dispatched to the method matching the HTTP verb?", ["MethodView.dispatch_request"]],
+  ["What prevents adding routes after the first request was served?", ["App._check_setup_finished", "setupmethod", "Scaffold._check_setup_finished", "Blueprint._check_setup_finished"]]
+ ],
+ "chi": [
+  ["How is a URL pattern inserted into the routing tree?", ["node.InsertRoute", "node.addChild"]],
+  ["How does the router find the handler for a request path?", ["node.FindRoute", "node.findRoute", "Mux.routeHTTP"]],
+  ["What happens when no route matches?", ["Mux.NotFoundHandler", "Mux.NotFound", "Mux.routeHTTP"]],
+  ["How are middlewares composed into a single handler?", ["chain", "Chain", "ChainHandler"]],
+  ["Where are URL parameters read from the request context?", ["URLParam", "Context.URLParam", "URLParamFromCtx"]],
+  ["How do you attach a sub-router under a prefix?", ["Mux.Mount", "Mux.Route"]],
+  ["What recovers from panics in handlers and logs the stack?", ["Recoverer", "PrintPrettyStack"]],
+  ["How is gzip compression of responses decided?", ["Compress", "Compressor.Handler", "Compressor.selectEncoder", "compressResponseWriter.WriteHeader", "compressResponseWriter.isCompressible"]],
+  ["Which code limits the number of concurrent requests?", ["Throttle", "ThrottleWithOpts", "ThrottleBacklog", "throttler.ServeHTTP"]],
+  ["How is the client's real IP address determined behind a proxy?", ["RealIP", "realIP"]],
+  ["How is a unique id assigned to every request?", ["RequestID"]],
+  ["How can I walk over all registered routes?", ["Walk", "walk"]],
+  ["Where does basic authentication check credentials?", ["BasicAuth"]],
+  ["How are regular expressions in route patterns parsed?", ["patNextSegment"]]
+ ],
+ "express": [
+  ["How does the app start listening on a port?", ["app.listen"]],
+  ["How is a middleware function mounted at a path?", ["app.use"]],
+  ["Where is a template file located and rendered?", ["app.render", "View", "View.lookup", "View.render", "tryRender"]],
+  ["How does the response send JSON with configured spacing and escaping?", ["res.json", "stringify"]],
+  ["How are files streamed to the client as downloads?", ["res.download", "res.sendFile", "sendfile"]],
+  ["Where are ETags generated for response bodies?", ["createETagGenerator", "res.send", "compileETag"]],
+  ["How is the trust proxy setting compiled into a function?", ["compileTrust"]],
+  ["Which code checks whether a cached response is still fresh?", ["req.fresh", "defineGetter", "request.js"]],
+  ["How are cookies set on a response?", ["res.cookie"]],
+  ["Where does the default error logging happen when a request fails?", ["logerror", "app.handle"]],
+  ["How does content negotiation choose a response format?", ["res.format", "req.accepts"]],
+  ["Which function creates a new application object?", ["createApplication"]]
+ ]
+}

@@ -1,0 +1,30 @@
+[project]
+name = "codeatlas"
+version = "0.1.0"
+description = "Point it at an unfamiliar repository: architecture map, dependency tracing, and answers with verified code references"
+requires-python = ">=3.12"
+dependencies = [
+  "anthropic>=2.25,<3",
+  "fastapi>=0.170",
+  "fastembed>=0.10",
+  "neo4j>=6.4,<7",
+  "networkx>=3.4",
+  "numpy>=2",
+  "uvicorn>=0.58",
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "httpx", "jedi", "ziglang"]
+
+[project.scripts]
+atlas = "atlas.cli:main"
+
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["atlas"]
+
+[tool.setuptools.package-data]
+atlas = ["static/*"]
