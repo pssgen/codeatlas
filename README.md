@@ -78,7 +78,7 @@ Call resolution, compared with each language's own analyser (go/types, Jedi, the
 | gin | Go | 97.9% | 100.0% |
 | flask * | Python | 97.8% | 100.0% |
 | click | Python | 95.7% | 99.9% |
-| requests | Python | 97.1% | 99.9% |
+| requests | Python | 97.1% | 99.8% |
 | hono * | TypeScript | 79.8% | 99.9% |
 | zustand * | TypeScript | 98.5% | 100.0% |
 | zod * | TypeScript | 88.8% | 100.0% |
@@ -90,7 +90,6 @@ Retrieval on 40 hand-written questions over flask, chi and express (`python eval
 ## Limits
 
 - The Claude backend is tested against a simulated API only; it has not yet been run with a real account. The Ollama backend has been run for real.
-- The accuracy table is being re-measured on the latest resolver.
 - Static analysis only. Calls through untyped values, stored functions, reflection, dependency injection or framework magic are missed. This is most visible in JavaScript and in callback-heavy TypeScript.
 - Calls inside Rust macro bodies are not seen.
 - Files over 1 MiB, minified files and `vendor`/`node_modules` are skipped.

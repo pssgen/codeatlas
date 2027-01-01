@@ -1,0 +1,36 @@
+chi: 1434 true in-repo call sites (3474 with known targets)
+  recall      99.4%   (high-confidence edges only 99.2%)
+  precision  100.0%   conf >= 0.9, n=1423
+  precision  100.0%   conf 0.5 (unique name), n=3
+cobra: 2193 true in-repo call sites (4022 with known targets)
+  recall     100.0%   (high-confidence edges only 96.1%)
+  precision  100.0%   conf >= 0.9, n=2107
+  precision  100.0%   conf 0.5 (unique name), n=86
+gin: 3837 true in-repo call sites (9265 with known targets)
+  recall      97.9%   (high-confidence edges only 97.3%)
+  precision  100.0%   conf >= 0.9, n=3733
+  precision  100.0%   conf 0.5 (unique name), n=25
+flask: 1217 true in-repo call sites (2259 with known targets)
+  recall      97.8%   (high-confidence edges only 97.5%)
+  precision  100.0%   conf >= 0.9, n=1187
+  precision   75.0%   conf 0.5 (unique name), n=4
+click: 3403 true in-repo call sites (5485 with known targets)
+  recall      95.7%   (high-confidence edges only 95.2%)
+  precision   99.9%   conf >= 0.9, n=3243
+  precision   76.2%   conf 0.5 (unique name), n=21
+requests: 1074 true in-repo call sites (2102 with known targets)
+  recall      97.1%   (high-confidence edges only 96.9%)
+  precision   99.8%   conf >= 0.9, n=1043
+  precision  100.0%   conf 0.5 (unique name), n=2
+hono: 11764 true in-repo call sites (18243 with known targets)
+  recall      79.8%   (high-confidence edges only 78.2%)
+  precision   99.9%   conf >= 0.9, n=9208
+  precision   92.1%   conf 0.5 (unique name), n=202
+zustand: 261 true in-repo call sites (585 with known targets)
+  recall      98.5%   (high-confidence edges only 98.5%)
+  precision  100.0%   conf >= 0.9, n=257
+  precision    0.0%   conf 0.5 (unique name), n=2
+zod: 9347 true in-repo call sites (13512 with known targets)
+  recall      88.8%   (high-confidence edges only 88.4%)
+  precision  100.0%   conf >= 0.9, n=8266
+  precision   81.6%   conf 0.5 (unique name), n=49
