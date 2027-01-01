@@ -150,3 +150,7 @@ node tests/ui.mjs      # the real app in headless Chrome; needs `atlas serve`
 node tests/look.mjs shots flask       # the opening view: every name readable, nothing cut, 3D and 2D, desktop and phone
 node tests/graph.mjs shots https://github.com/theskumar/python-dotenv tests/calls/python-dotenv.json
 ```
+
+## License
+
+[Apache 2.0](LICENSE). The built interface includes third-party code and a font under their own licenses, listed in [THIRD_PARTY_LICENSES.md](atlas/static/THIRD_PARTY_LICENSES.md).

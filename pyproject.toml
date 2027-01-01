@@ -3,6 +3,8 @@ name = "codeatlas"
 version = "0.1.0"
 description = "Point it at an unfamiliar repository: architecture map, dependency tracing, and answers with verified code references"
 requires-python = ">=3.12"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 dependencies = [
   "anthropic>=2.25,<3",
   "fastapi>=0.170",
@@ -22,7 +24,7 @@ dev = ["pytest", "jedi", "ziglang"]
 atlas = "atlas.cli:main"
 
 [build-system]
-requires = ["setuptools>=75"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
