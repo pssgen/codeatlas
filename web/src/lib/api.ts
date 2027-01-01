@@ -1,9 +1,19 @@
 export type Codebase = { name: string; status: string; files: number; symbols: number; indexed_at: string; kind: "git" | "upload" | "folder"; origin: string; langs: Record<string, number> }
-export type Job = { id: string; label: string; state: "queued" | "running" | "done" | "failed" | "cancelled"; stage: string; first: string; pct: number | null; error: string | null; repo: string | null; search: number | null; seconds: number }
+export type Job = { id: string; label: string; state: "queued" | "running" | "done" | "failed" | "cancelled"; stage: string; first: string; pct: number | null; error: string | null; repo: string | null; graph: boolean; search: number | null; seconds: number; shown: number | null }
+export type GNode = { id: number; name: string; file: string; line: number; module: string; kind: string; calls: number; callers: number; test?: boolean; entry?: string }
+export type GLink = { source: number; target: number; kind: "call" | "callback" | "implementation"; lines: number[]; guess?: boolean }
+export type GraphPart = { nodes: GNode[]; links: GLink[] }
+export type GraphStart = GraphPart & { total: { functions: number; links: number; entries: number } }
+export type GraphPath = GraphPart & { path: number[]; reversed: boolean }
+export type EntryGroup = { module: string; total: number; items: { id: number; name: string; why: string; reach: number }[] }
+export type Call = { id: number; name: string; short: string; file: string; line: number; test: boolean; kind: GLink["kind"]; lines: number[]; guess?: boolean }
+export type FnDetail = GNode & { end: number; doc: string; code: string | null; problem?: string; callees: Call[]; from: Call[] }
 export type Provider = { id: string; name: string; kind: string; base_url: string; key_url: string | null; needs_key: boolean; editable_base: boolean; local: boolean; has_key: boolean }
 export type Settings = { active: { provider: string; provider_name: string; model: string; local: boolean } | null; providers: Provider[] }
 export type Ref = { id: string; name: string; kind?: string; at: string; doc?: string }
-export type Component = { name: string; files: number; lines: number; layer: number; used_by: number; depends_on: number; doc: string; top: Ref[] }
+export type Component = { name: string; files: number; lines: number; layer: number; used_by: number; depends_on: number; doc: string; top: Ref[]; contents?: FileEntry[] }
+export type FileEntry = { path: string; lines: number; symbols: { id: string; name: string; kind: string }[] }
+export type Graph = { components: Component[]; links: Link[] }
 export type Link = { from: string; to: string; weight: number; back: boolean; evidence: { from: string; to: string; how: string; at: string }[] }
 export type Arch = {
   repo: string; components: Component[]; links: Link[]; languages: Record<string, number>
@@ -17,7 +27,7 @@ export type Sym = Hit & { code: string | null; problem?: string; out: Rel[]; in:
 export type Citation = { cite: string; path: string; start: number; end: number; status: "supported" | "unconfirmed" | "unchecked" | "unseen" | "invalid"; why?: string }
 export type Step = { name: string; args: Record<string, unknown> }
 export type Relevant = { id: string; name: string; kind: string; at: string; doc: string; calls: { id: string; name: string }[] }
-export type Answer = { answer: string; citations: Citation[]; steps: Step[]; relevant: Relevant[]; model: string; check: "model" | "words"; added?: number; seconds: number; cached: boolean }
+export type Answer = { answer: string; citations: Citation[]; steps: Step[]; relevant: Relevant[]; model: string; check: "model" | "words"; added?: number; likely?: { id: string; name: string; path: string; start: number; end: number } | null; seconds: number; cached: boolean }
 export type AskEvent = { type: "tool"; name: string; args: Record<string, unknown> } | { type: "thinking" } | { type: "relevant"; items: Relevant[] } | { type: "repair" } | { type: "checking" } | { type: "text"; text: string } | ({ type: "result" } & Answer) | { type: "error"; error: string }
 
 export class ApiError extends Error {

@@ -125,6 +125,7 @@ function EntryView({ e, retry }: { e: Entry; retry?: () => void }) {
       {e.status === "working" && <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground"><Spinner /> <span className="truncate">{e.note}</span></p>}
       {e.status !== "done" && !!e.relevant?.length && <Found items={e.relevant} />}
       {(e.answer || e.text) && <Prose text={e.answer?.answer ?? e.text} cites={e.answer?.citations ?? []} />}
+      {e.answer?.likely && <LikelyPlace p={e.answer.likely} />}
       {e.status === "stopped" && <p className="text-sm text-muted-foreground">Stopped. {retry && <Button variant="link" className="h-auto p-0" onClick={retry}>Ask again</Button>}</p>}
       {e.status === "failed" && <Problem title="No answer" retry={retry}>{e.error}</Problem>}
       {e.answer && (
@@ -138,7 +139,7 @@ function EntryView({ e, retry }: { e: Entry; retry?: () => void }) {
               </div>
             </div>
           )}
-          {!e.answer.citations.length && <p className="flex gap-2"><TriangleAlert className="size-4 shrink-0" /> This answer points to no code, so treat it with care.</p>}
+          {!e.answer.citations.length && !e.answer.likely && <p className="flex gap-2"><TriangleAlert className="size-4 shrink-0" /> This answer points to no code, so treat it with care.</p>}
           <details>
             <summary className="flex cursor-pointer items-center gap-1"><ChevronDown className="size-3 shrink-0" /> {e.answer.citations.length > 0 && `${e.answer.citations.length - bad.length} of ${e.answer.citations.length} references ${e.answer.check === "model" ? "back up the answer" : "match the wording of the answer"}. `}{e.answer.model}, {e.answer.seconds.toFixed(0)} s{e.answer.cached && ", saved answer"}</summary>
             <p className="mt-2">{e.answer.check === "model" ? "Each statement was compared with the code it cites in a separate pass by the same model." : `${e.answer.added ? `${e.answer.added} of the references were added by matching words, not by the model. ` : ""}References were compared with the code by their words. That is not proof, so open one to judge it yourself.`}</p>
@@ -149,6 +150,20 @@ function EntryView({ e, retry }: { e: Entry; retry?: () => void }) {
         </div>
       )}
     </article>
+  )
+}
+
+/** Shown when the model came up empty but search has a strong match. */
+function LikelyPlace({ p }: { p: NonNullable<Answer["likely"]> }) {
+  const inspect = useInspect()
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border p-4 text-sm">
+      <div className="min-w-0">
+        <p className="font-medium [overflow-wrap:anywhere]">Likely place: {p.name}</p>
+        <p className="text-muted-foreground">Found by search, not by the model. <Location at={`${p.path}:${p.start}`} /></p>
+      </div>
+      <Button size="sm" variant="outline" onClick={() => inspect({ kind: "lines", path: p.path, start: p.start, end: p.end })}>Show the code</Button>
+    </div>
   )
 }
 

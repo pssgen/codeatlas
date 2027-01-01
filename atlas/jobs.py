@@ -18,13 +18,14 @@ JOBS = {}
 
 
 class Job:
-    """state: queued | running | done | failed | cancelled. stage: fetching | unpacking | parsing | mapping"""
+    """state: queued | running | done | failed | cancelled. stage: fetching | unpacking | parsing | storing"""
 
     def __init__(self, label, source, first):
         self.id, self.label, self.source, self.first = str(next(_ids)), label, source, first
         self.state, self.stage, self.pct, self.error, self.repo = "queued", first, None, None, None
+        self.graph = False  # the call graph can be viewed
         self.search = None  # embedding progress, 0-100
-        self.result, self.cancel, self.started = None, threading.Event(), time.time()
+        self.result, self.cancel, self.started, self.shown = None, threading.Event(), time.time(), None
         with _lock:
             JOBS[self.id] = self
             for k in [k for k, j in JOBS.items() if j.state not in ("queued", "running") and j.started < time.time() - 3600]:
@@ -34,7 +35,7 @@ class Job:
         self.stage, self.pct = stage, pct
 
     def public(self):
-        return {k: getattr(self, k) for k in ("id", "label", "state", "stage", "pct", "error", "repo", "search", "result", "first")} | {"seconds": round(time.time() - self.started)}
+        return {k: getattr(self, k) for k in ("id", "label", "state", "stage", "pct", "error", "repo", "graph", "search", "result", "first")} | {"seconds": round(time.time() - self.started), "shown": self.shown}
 
 
 def submit(label, source, get, first, replace=None):
@@ -48,7 +49,11 @@ def submit(label, source, get, first, replace=None):
         job.state, path, name = "running", None, None
         try:
             path, name = get(job)
-            info, _ = pipeline.index(path, name, source, job.step, job.cancel)
+
+            def shown():
+                job.repo, job.graph, job.shown = name, True, round(time.time() - job.started, 1)
+
+            info, _ = pipeline.index(path, name, source, job.step, job.cancel, shown)
             job.result = {"files": info["stats"]["files"], "symbols": info["stats"]["symbols"]}
             job.repo, job.state = name, "done"
             start_embedding(name, job)
@@ -60,6 +65,7 @@ def submit(label, source, get, first, replace=None):
         except Exception:
             log.exception("indexing failed")
             job.error, job.state = "Something went wrong while indexing. The details are in the server log.", "failed"
+        job.graph = False
         if name and not replace:  # leave nothing half-added behind
             try:
                 pipeline.forget(name)
@@ -73,8 +79,8 @@ def submit(label, source, get, first, replace=None):
 
 
 def start_embedding(name, job=None):
-    job = job or Job(name, {}, "mapping")
-    job.repo, job.state, job.search = name, "done", 0
+    job = job or Job(name, {}, "parsing")
+    job.repo, job.graph, job.state, job.search = name, True, "done", 0
 
     def work():
         try:

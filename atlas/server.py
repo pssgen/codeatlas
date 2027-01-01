@@ -6,6 +6,7 @@ import tempfile
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Request
@@ -16,7 +17,7 @@ from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import agent, arch, jobs, models, pipeline, retrieve, settings, sources
+from . import agent, arch, graph, jobs, models, pipeline, retrieve, settings, sources
 from .db import AtlasError, repos, require_repo, run
 from .tools import Toolbox
 
@@ -85,7 +86,11 @@ def card(r):
 
 @app.get("/api/codebases")
 def list_codebases():
-    return {"codebases": [card(r) for r in repos()], "jobs": [j.public() for j in jobs.JOBS.values() if j.state in ("queued", "running", "failed") or j.search is not None]}
+    rows = [card(r) for r in repos()]
+    for j in jobs.JOBS.values():  # its graph can be explored while the rest is still being stored
+        if j.state == "running" and j.graph:
+            rows = [c for c in rows if c["name"] != j.repo] + [{"name": j.repo, "status": "preparing", "files": 0, "symbols": 0, "indexed_at": "9", "kind": j.source.get("kind", "folder"), "origin": j.label, "langs": {}}]
+    return {"codebases": sorted(rows, key=lambda c: c["name"].lower()), "jobs": [j.public() for j in jobs.JOBS.values() if j.state in ("queued", "running", "failed") or j.search is not None]}
 
 
 class AddGit(BaseModel):
@@ -216,10 +221,69 @@ def delete_key(provider: str):
 
 # --- exploring one codebase
 
+@app.get("/api/codebases/{repo}/graph")
+def graph_start(repo: str, cap: int = 120):
+    return graph.load(repo).start(min(max(cap, 20), 600))
+
+
+@app.get("/api/codebases/{repo}/graph/entries")
+def graph_entries(repo: str):
+    return graph.load(repo).entries()
+
+
+@app.get("/api/codebases/{repo}/graph/search")
+def graph_search(repo: str, q: str):
+    return graph.load(repo).search(q[:200])
+
+
+@app.get("/api/codebases/{repo}/graph/at")
+def graph_at(repo: str, path: str, line: int):
+    return graph.load(repo).at(path, line)
+
+
+@app.get("/api/codebases/{repo}/graph/node/{i}")
+def graph_node(repo: str, i: int):
+    g = graph.load(repo)
+    return g.detail(g.check(i))
+
+
+class Expand(BaseModel):
+    id: int
+    way: Literal["out", "in"] = "out"
+    have: list[int] = Field([], max_length=2000)
+
+
+@app.post("/api/codebases/{repo}/graph/expand")
+def graph_expand(repo: str, body: Expand):
+    g = graph.load(repo)
+    return g.expand(g.check(body.id), body.way, set(body.have))
+
+
+@app.get("/api/codebases/{repo}/graph/trace")
+def graph_trace(repo: str, id: int, cap: int = 80):
+    g = graph.load(repo)
+    return g.trace(g.check(id), min(max(cap, 5), 600))
+
+
+@app.get("/api/codebases/{repo}/graph/path")
+def graph_path(repo: str, a: int, b: int):
+    g = graph.load(repo)
+    return g.path(g.check(a), g.check(b))
+
+
 @app.get("/api/codebases/{repo}/architecture")
 def architecture(repo: str):
-    require_repo(repo)
+    graph.file(repo)
     return arch.load(repo)
+
+
+@app.get("/api/codebases/{repo}/inside")
+def inside(repo: str, name: str):
+    require_repo(repo)
+    m = arch.inside(repo, name)
+    if not m:
+        raise HTTPException(404, "No such component.")
+    return m
 
 
 @app.get("/api/codebases/{repo}/component")

@@ -18,6 +18,7 @@ import AddPage from "@/pages/add"
 
 const AskPage = lazy(() => import("@/pages/ask"))
 const CodePage = lazy(() => import("@/pages/code"))
+const GraphPage = lazy(() => import("@/pages/graph"))
 const MapPage = lazy(() => import("@/pages/map"))
 const SettingsPage = lazy(() => import("@/pages/settings"))
 
@@ -71,16 +72,17 @@ const Bar = ({ title, children }: { title: string; children?: React.ReactNode })
 )
 const Page = ({ title, children }: { title: string; children: React.ReactNode }) => <><Bar title={title} /><main className="flex-1 overflow-y-auto px-4"><Suspense fallback={null}>{children}</Suspense></main></>
 
-const TABS = { map: "Map", ask: "Ask", code: "Code" }
+const TABS = { graph: "Graph", ask: "Ask", code: "Search", parts: "Parts" }
 
 function CodebasePage() {
-  const { name = "", tab = "map" } = useParams()
+  const { name = "", tab = "graph" } = useParams()
   const { codebases, jobs, reload } = useStore()
   const go = useNavigate()
   const c = codebases!.find((c) => c.name === name)
   if (!c || !(tab in TABS)) return <Navigate to="/" replace />
-  const job = jobs.find((j) => j.repo === name && j.search !== null)
-  if (c.status !== "ready")
+  const preparing = c.status === "preparing"
+  const job = jobs.find((j) => j.repo === name && (preparing || j.search !== null))
+  if (c.status !== "ready" && !preparing)
     return (
       <>
         <Bar title={name} />
@@ -96,13 +98,13 @@ function CodebasePage() {
   return (
     <Inspector key={name} repo={name}>
       <Bar title={name}>
-        <Tabs value={tab} onValueChange={(t) => go(`/c/${encodeURIComponent(name)}/${t}`)} className="ml-auto">
-          <TabsList>{Object.entries(TABS).map(([k, v]) => <TabsTrigger key={k} value={k}>{v}</TabsTrigger>)}</TabsList>
+        <Tabs value={preparing ? "graph" : tab} onValueChange={(t) => go(`/c/${encodeURIComponent(name)}/${t}`)} className="ml-auto">
+          <TabsList>{Object.entries(TABS).map(([k, v]) => <TabsTrigger key={k} value={k} disabled={preparing && k !== "graph"}>{v}</TabsTrigger>)}</TabsList>
         </Tabs>
       </Bar>
-      {job && <p role="status" className="border-b px-4 py-1.5 text-xs text-muted-foreground">Improving search: {job.search}%. Everything already works.</p>}
+      {job && <p role="status" className="border-b px-4 py-1.5 text-xs text-muted-foreground">{preparing ? `Preparing questions and search: ${job.pct ?? 0}%. The graph is ready.` : `Improving search in the background: ${job.search}%. Everything already works.`}</p>}
       <Suspense fallback={<div className="flex-1 p-4"><Skeleton className="h-full min-h-64" /></div>}>
-        {tab === "ask" ? <AskPage repo={name} /> : tab === "map" ? <MapPage repo={name} /> : <CodePage repo={name} />}
+        {tab === "graph" || preparing ? <GraphPage key={name} repo={name} /> : tab === "ask" ? <AskPage repo={name} /> : tab === "parts" ? <MapPage repo={name} /> : <CodePage repo={name} />}
       </Suspense>
     </Inspector>
   )
@@ -126,7 +128,7 @@ function Nav() {
   const [removing, setRemoving] = useState<Codebase | null>(null)
   const [busy, setBusy] = useState(false)
   const close = () => setOpenMobile(false)
-  const running = jobs.filter((j) => j.state === "running" || j.state === "queued")
+  const running = jobs.filter((j) => (j.state === "running" && !j.graph) || j.state === "queued")
   async function remove() {
     setBusy(true)
     try {
@@ -154,7 +156,7 @@ function Nav() {
               {!codebases && <><Skeleton className="h-8" /><Skeleton className="h-8" /></>}
               {codebases && !codebases.length && !running.length && <p className="px-2 text-sm text-muted-foreground">None yet</p>}
               {running.map((j) => <SidebarMenuItem key={j.id}><SidebarMenuButton asChild><Link to={`/add?job=${j.id}`} onClick={close}><Spinner /> <span className="truncate">{j.label}</span></Link></SidebarMenuButton></SidebarMenuItem>)}
-              {codebases?.filter((c) => c.status === "ready" || !running.length).map((c) => (
+              {codebases?.filter((c) => c.status === "ready" || c.status === "preparing" || !running.length).map((c) => (
                 <SidebarMenuItem key={c.name}>
                   <SidebarMenuButton asChild isActive={pathname.split("/")[2] === encodeURIComponent(c.name)}>
                     <Link to={`/c/${encodeURIComponent(c.name)}`} onClick={close} title={c.origin}><FolderCode /> <span>{c.name}</span></Link>

@@ -31,6 +31,12 @@ def run(query, **params):
         raise AtlasError(f"Neo4j rejected the login for user {USER!r}; set NEO4J_PASSWORD.") from e
 
 
+def run_batched(query, **params):
+    """For CALL … IN TRANSACTIONS, which manages its own transactions: large deletes do not fit in one."""
+    with driver().session() as s:
+        s.run(query, parameters=params).consume()
+
+
 def repos():
     return run("MATCH (r:Repo) RETURN r.name AS name, r.root AS root, r.commit AS commit, r.status AS status, "
                "r.files AS files, r.symbols AS symbols, r.stats AS stats, r.indexed_at AS indexed_at, r.source AS source ORDER BY name")

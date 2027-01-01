@@ -175,7 +175,7 @@ function FolderList({ pick }: { pick: (p: string) => void }) {
   )
 }
 
-const STAGES: Record<string, string> = { fetching: "Download the code", unpacking: "Unpack the files", parsing: "Read code and trace dependencies", mapping: "Build the architecture map" }
+const STAGES: Record<string, string> = { fetching: "Download the code", unpacking: "Unpack the files", parsing: "Read the code and connect its functions" }
 
 function Indexing({ id, again }: { id: string; again: () => void }) {
   const [job, setJob] = useState<Job | null>(null)
@@ -191,7 +191,7 @@ function Indexing({ id, again }: { id: string; again: () => void }) {
         if (!live) return
         setJob(j)
         setError(null)
-        if (j.state === "done") {
+        if (j.graph && j.repo) {
           await reload()
           if (live) go(`/c/${encodeURIComponent(j.repo!)}`, { replace: true })
           return
@@ -218,7 +218,7 @@ function Indexing({ id, again }: { id: string; again: () => void }) {
         <Button onClick={() => { void del("/jobs/" + id).then(reload); again() }}>{job.state === "failed" ? "Try again" : "Add a codebase"}</Button>
       </>
     )
-  const stages = [...new Set([job.first, "parsing", "mapping"])]
+  const stages = [...new Set([job.first, "parsing"])]
   const now = stages.indexOf(job.stage)
   return (
     <>

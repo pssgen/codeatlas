@@ -40,7 +40,8 @@ CONCEPTS = [row.split() for row in """rank ranks ranking ranked prioritize prior
     filter select exclude match
     choose pick select decide
     config settings options preferences environment env
-    cache memoize memo""".split("\n")]
+    cache memoize memo
+    regular expression regex regexp rex pattern""".split("\n")]
 W = 0.1  # weight of coverage(), chosen on eval/questions.json
 FIELDS = ("s.id AS id, s.name AS name, s.qname AS qname, s.kind AS kind, s.path AS path, s.start AS start, s.end AS end, "
           "s.signature AS signature, s.doc AS doc, s.test AS test, s.rank AS rank")
@@ -60,13 +61,18 @@ def preload():
         pass
 
 
+MAX_EMBED = 3000
+
+
 def embed_repo(repo, progress=lambda done, total: None):
     """Embed symbols that have no up-to-date vector. Tests and plain variables stay reachable through full-text search."""
     model = f"{EMBED_MODEL}"
     run("MATCH (s:Symbol {repo:$r}) WHERE s.embedding IS NOT NULL AND coalesce(s.embed_model,'') <> $m REMOVE s.embedding", r=repo, m=model)
+    # Enough for the code that matters; on a large codebase the rest would keep the processor busy for an hour. Text search covers everything.
+    have = run("MATCH (s:Symbol {repo:$r}) WHERE s.embedding IS NOT NULL RETURN count(s) AS n", r=repo)[0]["n"]
     rows = run("MATCH (s:Symbol {repo:$r}) WHERE s.embedding IS NULL AND NOT s.test AND NOT s.kind IN ['variable','constant'] AND NOT (s.kind='file' AND s.code='' AND s.doc='') "
                "RETURN s.id AS id, s.kind AS kind, s.qname AS qname, s.path AS path, s.signature AS sig, s.doc AS doc, s.code AS code "
-               "ORDER BY coalesce(s.rank, 0) DESC", r=repo)
+               "ORDER BY coalesce(s.rank, 0) DESC LIMIT $n", r=repo, n=max(0, MAX_EMBED - have))
     texts = [f"{x['kind']} {x['qname']} ({split_ident(x['qname'])}) in {x['path']}\n{(x['doc'] or '')[:350]}\n{(x['code'] or '')[:450]}" for x in rows]
     # Most important symbols first, saved in chunks: an interrupted run is already useful and resumes where it stopped.
     for at in range(0, len(rows), 48):
@@ -139,6 +145,32 @@ def best_lines(code, start, q, n=3):
 
 _matrix = {}  # repo -> (stamp, ids, unit vectors)
 _matrix_lock = threading.Lock()
+
+
+def passages(lines, q, budget):
+    """Which lines of a symbol to show for a question: its first lines, then the best matching places wherever they are.
+
+    Ideas that occur all over the symbol say little about where the answer is, so rare ones weigh more. Returns (line indexes, share of the
+    question's ideas found in the best place, index of that place)."""
+    ideas = concepts(q)
+    words = [set(map(_stem, split_ident(l).split())) for l in lines]
+    hit = [[1.0 if w in t else 0.6 if near & t else 0.0 for w, near in ideas] for t in words]
+    weight = [math.log(1 + len(lines) / (1 + sum(h[k] > 0 for h in hit))) for k in range(len(ideas))]
+    span = lambda i: range(max(0, i - 1), min(len(lines), i + 2))
+    near_by = [sum(w * max(hit[j][k] for j in span(i)) for k, w in enumerate(weight)) for i in range(len(lines))]
+    score = [(near_by[i] + 0.5 * sum(x * w for x, w in zip(hit[i], weight)), i) for i in range(len(lines)) if any(hit[i])]
+    cost = lambda ix: sum(min(len(lines[i]), 260) + 6 for i in ix)
+    keep = set(range(min(2, len(lines))))
+    for _, i in sorted(score, key=lambda x: (-x[0], x[1])):
+        new = set(range(max(0, i - 2), min(len(lines), i + 4)))
+        if cost(keep | new) > budget:
+            new = {i}  # a long line may fit without its surroundings
+            if cost(keep | new) > budget:
+                continue
+        keep |= new
+    best = max(score, key=lambda x: (x[0], -x[1]), default=(0, 0))[1]
+    found = sum(w for k, w in enumerate(weight) if max((hit[j][k] for j in range(max(0, best - 3), min(len(lines), best + 4))), default=0) > 0) if lines else 0
+    return keep, found / (sum(weight) or 1), best
 
 
 def _vectors(repo):

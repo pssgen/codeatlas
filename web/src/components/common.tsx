@@ -24,12 +24,12 @@ export function Problem({ title, children, retry }: { title: string; children?: 
   )
 }
 
-const LANG: Record<string, string> = { py: "python", pyi: "python", go: "go", rs: "rust", ts: "typescript", mts: "typescript", cts: "typescript", tsx: "tsx", js: "javascript", mjs: "javascript", cjs: "javascript", jsx: "jsx", java: "javascript", md: "markdown" }
+export const LANG: Record<string, string> = { py: "python", pyi: "python", go: "go", rs: "rust", ts: "typescript", mts: "typescript", cts: "typescript", tsx: "tsx", js: "javascript", mjs: "javascript", cjs: "javascript", jsx: "jsx", java: "javascript", md: "markdown" }
 
 export function Code({ code, path, start, mark }: { code: string; path: string; start: number; mark?: [number, number] }) {
   const { resolvedTheme } = useTheme()
   return (
-    <Highlight code={code} language={LANG[path.split(".").pop() ?? ""] ?? "text"} theme={resolvedTheme === "dark" ? themes.vsDark : themes.github}>
+    <Highlight code={code.replaceAll("\t", "    ")} language={LANG[path.split(".").pop() ?? ""] ?? "text"} theme={resolvedTheme === "dark" ? themes.vsDark : themes.github}>
       {({ tokens, getLineProps, getTokenProps }) => (
         <pre tabIndex={0} aria-label={`Source of ${path}`} className="max-h-[60vh] overflow-auto rounded-md border bg-muted/40 py-2 font-mono text-xs leading-5">
           <code className="block w-max min-w-full">

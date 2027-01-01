@@ -83,17 +83,19 @@ try {
   await type("#url", url); const t0 = Date.now(); await press("Enter")
   await until(text("Adding codebase"), "progress"); await shot("progress")
   const name = url.split("/").pop(); added.push(name)
-  await until(`location.pathname.startsWith('/c/')&&document.querySelectorAll('.react-flow__node').length>0`, "map after adding", 180000)
-  step("git URL to map in", ((Date.now() - t0) / 1000).toFixed(1) + " s"); await sleep(500); await shot("map")
+  await until(`location.pathname.startsWith('/c/')&&/of [\\d,]+ functions/.test(document.body.innerText)`, "graph after adding", 180000)
+  step("git URL to graph in", ((Date.now() - t0) / 1000).toFixed(1) + " s"); await sleep(500); await shot("map")
 
-  // --- map, panel, source
+  // --- parts, panel, source
+  await until("!document.querySelector('[role=tab][disabled]')", "everything stored", 120000)
+  await click("[role=tab]", "Parts"); await until("document.querySelectorAll('.react-flow__node').length>0", "parts"); await sleep(500); await shot("parts")
   await click(".react-flow__node"); await until(text("Depends on"), "component panel"); await sleep(400); await shot("component")
   await press("Escape"); await sleep(400)
   await click("aside button"); await until("!!document.querySelector('[role=dialog] pre')", "source"); await sleep(400); await shot("symbol"); await press("Escape"); await sleep(400)
   step("component and source panels")
 
   // --- search
-  await click("[role=tab]", "Code"); await until("!!document.querySelector('input[type=search]')", "search"); await type("input[type=search]", "check a signature")
+  await click("[role=tab]", "Search"); await until("!!document.querySelector('input[type=search]')", "search"); await type("input[type=search]", "check a signature")
   step("search in", await until("document.querySelectorAll('main li').length>2", "results", 30000), "ms"); await shot("search")
   await type("input[type=search]", "zzqqxx"); await until(text("Nothing matches"), "no results")
 
@@ -103,12 +105,12 @@ try {
   await go("/add"); await click("[role=tab]", "Upload"); await until(text("Drop a ZIP"), "upload"); await shot("upload")
   await setFiles("#zip", [path.join(tmp, "ui-bad.zip")]); await until(text("not a readable ZIP"), "bad zip message"); await shot("zip-error")
   await go("/add"); await click("[role=tab]", "Upload"); await setFiles("#zip", [path.join(tmp, "ui-zip.zip")]); added.push("ui-zip")
-  await until("location.pathname==='/c/ui-zip'&&document.querySelectorAll('.react-flow__node').length>0", "zip map", 60000); step("ZIP upload")
+  await until("location.pathname==='/c/ui-zip'&&/of [\\d,]+ functions/.test(document.body.innerText)", "zip map", 60000); step("ZIP upload")
   await go("/add"); await click("[role=tab]", "Upload"); await setFiles("#dir", [proj]); added.push("ui-folder")
-  await until("location.pathname==='/c/ui-folder'&&document.querySelectorAll('.react-flow__node').length>0", "folder upload map", 60000); step("folder upload")
+  await until("location.pathname==='/c/ui-folder'&&/of [\\d,]+ functions/.test(document.body.innerText)", "folder upload map", 60000); step("folder upload")
   await go("/add"); await click("[role=tab]", "Local folder"); await click("button", "Browse"); await until("!!document.querySelector('[role=dialog]')&&document.querySelectorAll('[role=dialog] button').length>3", "folder picker"); await shot("browse"); await press("Escape")
   await type("#path", proj); await press("Enter"); added.push("ui-folder-2")
-  await until("location.pathname==='/c/ui-folder-2'&&document.querySelectorAll('.react-flow__node').length>0", "local folder map", 60000); step("local folder")
+  await until("location.pathname==='/c/ui-folder-2'&&/of [\\d,]+ functions/.test(document.body.innerText)", "local folder map", 60000); step("local folder")
 
   // --- settings and asking
   await go("/settings"); await until("!!document.querySelector('#provider')", "settings"); await sleep(1500); await shot("settings")
@@ -117,7 +119,7 @@ try {
 
   // --- phone
   await wide(390, 800)
-  for (const [p, n] of [["/add", "add"], [`/c/${name}`, "map"], [`/c/${name}/ask`, "ask"], [`/c/${name}/code`, "code"], ["/settings", "settings"]]) { await go(p); await sleep(900); await noOverflow(p); await shot("phone-" + n) }
+  for (const [p, n] of [["/add", "add"], [`/c/${name}`, "graph"], [`/c/${name}/parts`, "parts"], [`/c/${name}/ask`, "ask"], [`/c/${name}/code`, "code"], ["/settings", "settings"]]) { await go(p); await sleep(900); await noOverflow(p); await shot("phone-" + n) }
   await click("button", "Toggle Sidebar"); await sleep(500); await shot("phone-menu"); await press("Escape"); await wide(1400); step("phone width")
 
   // --- removal

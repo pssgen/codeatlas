@@ -95,7 +95,7 @@ def dispatch(a):
             jobs.start_embedding = lambda *_: None
         last = None
         while job.state in ("queued", "running") or job.search is not None:
-            now = f"{job.stage}{'' if job.pct is None else f' {job.pct}%'}" if job.state != "done" else f"preparing search {job.search}%"
+            now = f"{job.stage}{'' if job.pct is None else f' {job.pct}%'}" if job.state != "done" else f"improving search {job.search}%"
             if now != last:
                 log(now)
                 last = now

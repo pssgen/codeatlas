@@ -3,9 +3,10 @@
 Add a codebase you have never seen. CodeAtlas maps how it fits together, traces what depends on what, and answers questions with links to the lines of code behind each answer.
 
 - **Add code** by Git URL, ZIP or folder upload, or a local folder.
-- **Map**: parts of the system, what each depends on and the line that causes it, most used symbols, entry points.
+- **Graph**: functions and methods, and what calls what, in 3D or 2D. It opens at the code's starting points. Click a function to read its source beside the graph, click a call in the source to follow it, trace everything a function sets in motion, or find the path between two functions.
 - **Ask**: the relevant code appears in a second or two, then the written answer with clickable references.
-- **Code**: find functions and classes by name or by what they do.
+- **Search**: find functions and classes by name or by what they do.
+- **Parts**: how folders depend on each other.
 
 Supports Go, Python, JavaScript, TypeScript, Java and Rust. Code is read, never run.
 
@@ -23,7 +24,7 @@ bash build.sh            # indexer and web interface; the first build takes a fe
 
 ## Choosing a model
 
-The map and code search need no model. To ask questions, open **Settings**, choose a provider, paste a key, pick a model and test it.
+The graph and search need no model. To ask questions, open **Settings**, choose a provider, paste a key, pick a model and test it.
 
 | | |
 |---|---|
@@ -63,6 +64,7 @@ callees of Flask.wsgi_app [src/flask/app.py:1627-1677]
 ```mermaid
 flowchart LR
   repo[Codebase] --> idx["Go indexer<br/>Tree-sitter, name and type resolution"]
+  idx --> graph["Call graph<br/>in memory, shown first"]
   idx --> db[("Neo4j<br/>symbols, calls, imports")]
   db <--> arch["Architecture analysis<br/>parts, layers, importance"]
   db <--> rag["Retrieval<br/>text, meaning, names, coverage"]
@@ -72,10 +74,11 @@ flowchart LR
 ```
 
 - **Indexer** (`indexer/`, Go) resolves each call through scopes, imports, re-exports, inheritance and locally inferred types, not by matching names. The few calls matched by name only are marked as possible matches.
+- **Call graph** (`atlas/graph.py`) is read straight from the indexer's output, so it is on screen before the database is filled. Starting points are main functions, scripts, commands, routes, tool handlers, callbacks and exported functions that nothing else calls.
 - **Architecture** (`atlas/arch.py`) groups files into parts, orders them into layers and ranks symbols by how much of the code relies on them.
 - **Retrieval** (`atlas/retrieve.py`) works on whole functions and classes, not text chunks.
 - **Agent** (`atlas/agent.py`) starts from lookups chosen for the question. Hosted models can then use nine read-only tools; local models get one short, focused prompt.
-- **Web interface** (`web/`) is React with [shadcn/ui](https://ui.shadcn.com) and React Flow.
+- **Web interface** (`web/`) is React with [shadcn/ui](https://ui.shadcn.com), [3d-force-graph](https://github.com/vasturiano/3d-force-graph) and React Flow. Without WebGL the graph is 2D.
 
 ### What the reference check means
 
@@ -106,10 +109,25 @@ Call resolution, compared with each language's own analyser (go/types, Jedi, the
 
 Retrieval on 40 hand-written questions over flask, chi and express (`python eval/retrieval.py`): a symbol that answers the question is in the top 5 for 90% and the top 10 for 92%. The ranking weights were chosen on these same questions, so expect somewhat less elsewhere.
 
+## Speed
+
+Measured on a laptop without a working graphics card, from pasting the URL to the graph on screen:
+
+| Repository | Functions | Graph on screen | Everything stored |
+|---|---|---|---|
+| python-dotenv | 206 | 5 s | under 10 s |
+| ky | 1,427 | 3 s | under 10 s |
+| awslabs/mcp | 36,828 | 40 s, of which about 25 s is the download | 78 s |
+
+Turning the 3D graph runs at 34 to 47 frames per second with 120 functions shown. At most 220 are shown at once in 3D and 450 in 2D; older ones are hidden when you go further. `node tests/graph.mjs <out-dir> <git-url>` repeats the measurement.
+
+Search by meaning is prepared afterwards at the lowest priority, for the 3,000 most used symbols.
+
 ## Limits
 
 - Hosted providers have been tested against simulated servers only, not with real accounts. Ollama has been used for real.
 - Static analysis only. Calls through untyped values, stored functions, reflection, dependency injection or framework magic are missed. This is most visible in JavaScript and in callback-heavy TypeScript.
+- In the graph, violet links are functions handed over (to a router, for example) or possible implementations of an interface method: they may run, but the code does not show when. Orange links were matched by name only.
 - Calls inside Rust macro bodies are not seen.
 - Files over 1 MiB, minified files and `vendor`/`node_modules` are skipped.
 - A re-index parses everything again (seconds) but only re-embeds symbols that changed.
@@ -127,4 +145,5 @@ The server listens on this computer only, has no login, and rejects requests fro
 ```bash
 bash test.sh           # Go and Python; needs Neo4j
 node tests/ui.mjs      # the real app in headless Chrome; needs `atlas serve`
+node tests/graph.mjs shots https://github.com/theskumar/python-dotenv tests/calls/python-dotenv.json
 ```

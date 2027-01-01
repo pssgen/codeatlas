@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"regexp"
+	"runtime"
 	"strings"
 	"unsafe"
 
@@ -60,6 +61,9 @@ func extract(repo, path string, src []byte) (f *File, err error) {
 			err = fmt.Errorf("%s: %v", path, r)
 		}
 	}()
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	defer resetArena() // runs after the tree and the parser are closed
 	p := ts.NewParser()
 	defer p.Close()
 	if err := p.SetLanguage(ts.NewLanguage(grammars[lang]())); err != nil {

@@ -337,3 +337,35 @@ def test_statement_about_other_code_is_not_confirmed(box):
         c = found("app/util.py:1-2", "app/util.py", 1, 2)
         agent.check_support(box, None, f"{said} [app/util.py:1-2].", [c])
         assert (c["status"] == "supported") if why is None else (c["status"] == "unconfirmed" and why in c["why"]), c
+
+
+def long_function(at, total=120):
+    """A function whose top lines mention the subject repeatedly and whose answer sits at line `at`."""
+    body = [f"    note({i}, 'sentence of the prisoner')" if i < 15 else f"    step_{i} = value_{i} + 1" for i in range(1, total)]
+    body[at - 2] = "    share = total / 3 if never_convicted else total / 2  # one third or one half of the maximum"
+    return ["def decide(total, never_convicted):", *body]
+
+
+@pytest.mark.parametrize("at", [20, 60, 95, 119])
+def test_excerpt_reaches_the_answer_anywhere_in_a_long_function(at):
+    lines = long_function(at)
+    keep, share, best = retrieve.passages(lines, "Which function decides between one third and one half of the maximum sentence?", 900)
+    assert at - 1 in keep and 0 in keep and abs(best - (at - 1)) <= 1 and share > 0.5
+    assert sum(len(lines[i]) + 6 for i in keep) <= 900
+
+
+def test_likely_place_is_shown_when_the_model_finds_nothing(box):
+    (box.src / "app/law.py").write_text("\n".join(long_function(60)) + "\n")
+    pipeline.index(box.src, REPO, {"kind": "folder"})
+    try:
+        m = Scripted(("The function is not explicitly named in the provided code.", []))
+        m.small = True
+        r = agent.ask(REPO, "Which function decides between one third and one half of the maximum sentence?", m)
+        assert "never_convicted else" in m.sent[0]
+        assert r["likely"]["name"] == "decide" and r["likely"]["start"] <= 60 <= r["likely"]["end"]
+        m = Scripted(("It does not contain any code about that.", []))
+        m.small = True
+        assert agent.ask(REPO, "Where are unpaid parking fines stored?", m)["likely"] is None
+    finally:
+        (box.src / "app/law.py").unlink()
+        pipeline.index(box.src, REPO, {"kind": "folder"})

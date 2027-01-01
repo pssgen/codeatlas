@@ -1,0 +1,11 @@
+[["src/aws-api-mcp-server/awslabs/aws_api_mcp_server/server.py", "call_aws", "expand_regions_if_needed", 271],
+ ["src/aws-api-mcp-server/awslabs/aws_api_mcp_server/server.py", "call_aws", "_execute_single_command", 276],
+ ["src/aws-api-mcp-server/awslabs/aws_api_mcp_server/server.py", "_execute_single_command", "call_aws_helper", 284],
+ ["src/aws-api-mcp-server/awslabs/aws_api_mcp_server/server.py", "call_aws_helper", "translate_cli_to_ir", 304],
+ ["src/aws-api-mcp-server/awslabs/aws_api_mcp_server/server.py", "call_aws_helper", "validate", 305],
+ ["src/aws-api-mcp-server/awslabs/aws_api_mcp_server/server.py", "call_aws_helper", "check_security_policy", 337],
+ ["src/aws-api-mcp-server/awslabs/aws_api_mcp_server/server.py", "call_aws_helper", "request_consent", 344],
+ ["src/aws-api-mcp-server/awslabs/aws_api_mcp_server/server.py", "call_aws_helper", "get_help_document", 347],
+ ["src/aws-api-mcp-server/awslabs/aws_api_mcp_server/server.py", "call_aws_helper", "execute_awscli_customization", 350],
+ ["src/aws-api-mcp-server/awslabs/aws_api_mcp_server/server.py", "call_aws_helper", "interpret_command", 357],
+ ["src/aws-api-mcp-server/awslabs/aws_api_mcp_server/server.py", "main", "validate_aws_region", 445]]

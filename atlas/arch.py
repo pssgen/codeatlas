@@ -12,7 +12,7 @@ from .db import run
 
 EDGE_WEIGHT = {"CALLS": 1, "REFERENCES": 0.5, "EXTENDS": 3, "IMPLEMENTS": 3}
 SIDE_DIRS = {"example", "examples", "_examples", "docs", "doc", "samples", "benchmark", "benchmarks", "bench", "scripts", "tools", "build"}
-ROUTE = re.compile(r"(^|\.)(route|get|post|put|patch|delete|websocket|command|group|task|on_event|callback)\(|"
+ROUTE = re.compile(r"(^|\.)(tool|resource|prompt)\b|(^|\.)(route|get|post|put|patch|delete|websocket|command|group|task|on_event|callback)\(|"
                    r"^(Get|Post|Put|Patch|Delete|Request)Mapping|^(Get|Post|Put|Delete|Patch|Controller)\(")
 
 
@@ -158,17 +158,16 @@ def manifests(root):
     return [{"what": str(a), "target": str(b)} for a, b in out]
 
 
-def analyze(repo):
-    """Compute the architecture of an indexed repo, store it in the graph and return it."""
-    root = run("MATCH (r:Repo {name:$r}) RETURN r.root AS root", r=repo)[0]["root"]
-    files = run("MATCH (f:File {repo:$r}) RETURN f.path AS path, f.lang AS lang, f.lines AS lines, f.test AS test", r=repo)
-    syms = run("MATCH (s:Symbol {repo:$r}) RETURN s.id AS id, s.name AS name, s.qname AS qname, s.kind AS kind, s.path AS path, "
-               "s.start AS start, s.end AS end, s.exported AS exported, s.test AS test, s.decorators AS decorators, s.lang AS lang, "
-               "s.doc AS doc, CASE WHEN s.kind='file' THEN s.code ELSE '' END AS code", r=repo)
-    edges = run("MATCH (a:Symbol {repo:$r})-[e:CALLS|REFERENCES|EXTENDS|IMPLEMENTS]->(b:Symbol) WHERE e.conf >= 0.9 AND a <> b "
-                "RETURN a.id AS a, b.id AS b, type(e) AS t, e.count AS n, e.lines AS lines", r=repo)
-    imports = run("MATCH (a:File {repo:$r})-[e:IMPORTS]->(b:File) RETURN a.path AS a, b.path AS b, e.lines AS lines, e.via AS via", r=repo)
-    members = run("MATCH (a:Symbol {repo:$r})-[:HAS_MEMBER]->(b) RETURN a.id AS a, b.id AS b", r=repo)
+def analyze(repo, root, g):
+    """Compute the architecture from the indexer's graph file (see graph.read). Needs no database; `store` saves the result there."""
+    F, N = g["files"], g["nodes"]
+    files = [{"path": p, "lang": lang, "lines": lines, "test": test} for p, lang, lines, test, _ in F]
+    syms = [{"id": f"{repo}:{F[n[3]][0]}#{n[0]}", "name": n[1], "qname": n[0].split("~")[0] if n[2] != "file" else F[n[3]][0], "kind": n[2], "path": F[n[3]][0], "start": n[4], "end": n[5],
+             "test": n[6], "exported": n[7], "doc": n[8], "decorators": n[9] or [], "lang": F[n[3]][1]} for n in N]
+    names = {"c": "CALLS", "r": "REFERENCES", "t": "REFERENCES", "e": "EXTENDS", "i": "IMPLEMENTS"}
+    edges = [{"a": syms[a]["id"], "b": syms[b]["id"], "t": names[k], "n": max(1, len(lines)), "lines": lines} for a, b, k, conf, lines in g["edges"] or [] if conf >= 0.9 and a != b]
+    imports = [{"a": F[a][0], "b": F[b][0], "lines": [line], "via": "use" if use else "import"} for a, b, line, use in g["imports"] or []]
+    members = [{"a": syms[p]["id"], "b": syms[m]["id"]} for m, p in g["parents"] or []]
     S = {s["id"]: s for s in syms}
     for f in files:
         f["role"] = "doc" if f["lang"] == "markdown" else role(f["path"], f["test"])
@@ -250,7 +249,7 @@ def analyze(repo):
             continue
         if s["name"] == "main" and s["kind"] in ("function", "method") and (s["lang"] != "go" or "/" not in s["qname"]):
             entries.append(card(s["id"], why="main function"))
-        elif s["kind"] == "file" and re.search(r"__name__\s*==\s*['\"]__main__['\"]", s["code"] or ""):
+        elif "__main__" in s["decorators"]:
             entries.append(card(s["id"], why="runnable script"))
         elif dec := next((d for d in s["decorators"] or [] if ROUTE.search(d)), None):
             entries.append(card(s["id"], why="@" + dec[:80]))
@@ -295,28 +294,73 @@ def analyze(repo):
     links = [{"from": a, "to": b, "weight": round(d["weight"], 1), "back": (a, b) in back,
               "evidence": [t for _, t in sorted(cev[a, b], key=lambda x: -x[0])[:4]]} for a, b, d in cg.edges(data=True)]
     links.sort(key=lambda e: -e["weight"])
-    ext = run("MATCH (f:File {repo:$r})-[:DEPENDS_ON]->(p:Package) WHERE f.path IN $src AND NOT p.name ENDS WITH '(std)' AND NOT p.name STARTS WITH '?' "
-              "RETURN p.name AS name, count(DISTINCT f) AS files ORDER BY files DESC, name LIMIT 25", r=repo, src=[f["path"] for f in src])
+    used = defaultdict(set)
+    for f, name in g["external"] or []:
+        if roles[F[f][0]] == "source" and not name.endswith("(std)") and not name.startswith("?"):
+            used[name].add(f)
+    ext = [{"name": n, "files": len(f)} for n, f in sorted(used.items(), key=lambda x: (-len(x[1]), x[0]))[:25]]
     arch = {"repo": repo, "components": comps, "links": links, "key_symbols": key, "hubs": hubs, "entry_points": entries[:40], "surface": surface,
             "declared": manifests(root), "cycles": cycles[:10], "misplaced": misplaced[:10], "external": ext,
             "roles": dict(Counter(f["role"] for f in files)), "languages": dict(Counter(f["lang"] for f in src).most_common())}
 
+    ranks = [{"id": i, "rank": r * len(rank)} for i, r in rank.items()]
+    return arch, {"files": [{"path": f["path"], "role": f["role"], "component": comp.get(f["path"])} for f in files], "ranks": ranks}
+
+
+def store(repo, arch, extra):
+    """Save the analysis beside the code graph, for retrieval and the component views."""
+    comps, links = arch["components"], arch["links"]
     run("MATCH (c:Component {repo:$r}) DETACH DELETE c", r=repo)
     run("UNWIND $rows AS x CREATE (c:Entity:Component {id:'component:'+$r+':'+x.name, repo:$r, name:x.name, files:x.files, lines:x.lines, layer:x.layer})",
         rows=[{k: c[k] for k in ("name", "files", "lines", "layer")} for c in comps], r=repo)
     run("UNWIND $rows AS x MATCH (f:Entity {id:'file:'+$r+':'+x.path}) SET f.role=x.role, f.component=x.component "
-        "WITH f, x WHERE x.component IS NOT NULL MATCH (c:Entity {id:'component:'+$r+':'+x.component}) CREATE (f)-[:IN_COMPONENT]->(c)",
-        rows=[{"path": f["path"], "role": f["role"], "component": comp.get(f["path"])} for f in files], r=repo)
+        "WITH f, x WHERE x.component IS NOT NULL MATCH (c:Entity {id:'component:'+$r+':'+x.component}) CREATE (f)-[:IN_COMPONENT]->(c)", rows=extra["files"], r=repo)
     run("UNWIND $rows AS x MATCH (a:Entity {id:'component:'+$r+':'+x.from}), (b:Entity {id:'component:'+$r+':'+x.to}) "
-        "CREATE (a)-[:COMPONENT_DEPENDS_ON {weight:x.weight, back:x.back}]->(b)", rows=links, r=repo)
-    rows = [{"id": i, "rank": rank.get(i, 0) * len(rank), "fan_in": len(callers[i]), "fan_out": len(callees[i])} for i in S]
-    for i in range(0, len(rows), 2000):
-        run("UNWIND $rows AS x MATCH (s:Entity {id:x.id}) SET s.rank=x.rank, s.fan_in=x.fan_in, s.fan_out=x.fan_out", rows=rows[i:i + 2000])
+        "CREATE (a)-[:COMPONENT_DEPENDS_ON {weight:x.weight, back:x.back}]->(b)", rows=[{k: e[k] for k in ("from", "to", "weight", "back")} for e in links], r=repo)
+    for i in range(0, len(extra["ranks"]), 5000):
+        run("UNWIND $rows AS x MATCH (s:Entity {id:x.id}) SET s.rank=x.rank", rows=extra["ranks"][i:i + 5000])
     run("MATCH (r:Repo {name:$r}) SET r.arch=$a", r=repo, a=json.dumps(arch))
-    return arch
+
+
+def inside(repo, name):
+    """The map of one component: its own files, grouped and linked the same way as the whole codebase."""
+    files = run("MATCH (f:File {repo:$r, component:$c}) OPTIONAL MATCH (f)-[:CONTAINS]->(s:Symbol) WHERE s.kind IN $kinds AND NOT (:Symbol)-[:HAS_MEMBER]->(s) "
+                "WITH f, s ORDER BY s.rank DESC RETURN f.path AS path, f.lines AS lines, f.lang AS lang, "
+                "[x IN collect(s)[..12] | {id:x.id, name:x.qname, kind:x.kind, start:x.start}] AS symbols",
+                r=repo, c=name, kinds=["class", "struct", "interface", "trait", "function", "enum", "type", "record", "method"])
+    if not files:
+        return None
+    rows = run("MATCH (a:File {repo:$r, component:$c})-[e:IMPORTS]->(b:File {component:$c}) RETURN a.path AS a, b.path AS b, 'imports' AS how, a.path AS f, b.path AS t, 1.0 AS w, e.lines[0] AS l "
+               "UNION ALL MATCH (a:File {repo:$r, component:$c})-[:CONTAINS]->(x:Symbol)-[e:CALLS|EXTENDS|IMPLEMENTS]->(y:Symbol)<-[:CONTAINS]-(b:File {component:$c}) WHERE a <> b AND e.conf >= 0.9 "
+               "RETURN a.path AS a, b.path AS b, toLower(type(e)) AS how, x.qname AS f, y.qname AS t, 1.0 + e.count AS w, e.lines[0] AS l", r=repo, c=name)
+    g = nx.DiGraph()
+    g.add_nodes_from(f["path"] for f in files)
+    for e in rows:
+        old = g.get_edge_data(e["a"], e["b"], {"weight": 0})["weight"]
+        g.add_edge(e["a"], e["b"], weight=old + min(e["w"], 10))
+    comp = components(files, g)
+    cg, seen = nx.DiGraph(), defaultdict(list)
+    cg.add_nodes_from(set(comp.values()))
+    for e in rows:
+        a, b = comp[e["a"]], comp[e["b"]]
+        if a != b:
+            cg.add_edge(a, b, weight=cg.get_edge_data(a, b, {"weight": 0})["weight"] + min(e["w"], 10))
+            seen[a, b].append((e["w"], {"from": e["f"], "to": e["t"], "how": e["how"], "at": f"{e['a']}:{e['l'] or 1}"}))
+    lay, back = layers(cg)
+    by = defaultdict(list)
+    for f in files:
+        by[comp[f["path"]]].append(f)
+    return {"components": [{"name": c, "files": len(fs), "lines": sum(f["lines"] for f in fs), "layer": lay[c], "used_by": cg.in_degree(c), "depends_on": cg.out_degree(c), "doc": "", "top": [],
+                            "contents": [{"path": f["path"], "lines": f["lines"], "symbols": [s for s in f["symbols"] if s["id"]]} for f in sorted(fs, key=lambda f: -f["lines"])]}
+                           for c, fs in sorted(by.items())],
+            "links": [{"from": a, "to": b, "weight": round(d["weight"], 1), "back": (a, b) in back, "evidence": [x for _, x in sorted(seen[a, b], key=lambda x: -x[0])[:4]]}
+                      for a, b, d in cg.edges(data=True)]}
 
 
 def load(repo):
+    from . import graph
+    if a := graph.saved_arch(repo):  # available before the database is filled
+        return a
     return json.loads(run("MATCH (r:Repo {name:$r}) RETURN r.arch AS a", r=repo)[0]["a"])
 
 

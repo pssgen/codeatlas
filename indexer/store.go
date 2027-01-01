@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -59,13 +60,36 @@ func store(ctx context.Context, uri, user, pass string, ix *Index) error {
 			return err
 		}
 	}
+	// Batches run in parallel sessions. Relationship batches may lock the same nodes; the driver retries those.
+	done, total := 0, 1
+	var mu sync.Mutex
+	last := time.Now()
 	batch := func(q string, rows []map[string]any) error {
-		for i := 0; i < len(rows); i += 500 {
-			if err := run(q, map[string]any{"rows": rows[i:min(i+500, len(rows))], "repo": ix.Repo}); err != nil {
-				return err
-			}
+		const size = 1000
+		var wg sync.WaitGroup
+		var first error
+		slots := make(chan struct{}, 4)
+		for i := 0; i < len(rows); i += size {
+			part := rows[i:min(i+size, len(rows))]
+			slots <- struct{}{}
+			wg.Add(1)
+			go func() {
+				defer func() { <-slots; wg.Done() }()
+				err := run(q, map[string]any{"rows": part, "repo": ix.Repo})
+				mu.Lock()
+				defer mu.Unlock()
+				if err != nil && first == nil {
+					first = err
+				}
+				done += len(part)
+				if time.Since(last) > 300*time.Millisecond {
+					last = time.Now()
+					fmt.Printf(`{"stage":"storing","pct":%d}`+"\n", min(99, 100*done/total))
+				}
+			}()
 		}
-		return nil
+		wg.Wait()
+		return first
 	}
 	// "ready" is only restored by the analysis step, so a crashed run is visible as incomplete.
 	if err := run(`MERGE (r:Repo {name:$repo}) SET r.root=$root, r.commit=$commit, r.status='indexing', r.indexed_at=$now`,
@@ -73,40 +97,58 @@ func store(ctx context.Context, uri, user, pass string, ix *Index) error {
 		return err
 	}
 	stamp := fmt.Sprint(time.Now().UnixNano())
+	total = len(ix.Files) + 2*len(ix.Symbols) + len(ix.Edges)
+	known, err := neo4j.ExecuteQuery(ctx, drv, "MATCH (n:Entity {repo:$repo}) RETURN n.id LIMIT 1", map[string]any{"repo": ix.Repo}, neo4j.EagerResultTransformer)
+	if err != nil {
+		return err
+	}
+	fresh := len(known.Records) == 0
 	var files, syms []map[string]any
 	for _, f := range ix.Files {
 		files = append(files, map[string]any{"id": "file:" + ix.Repo + ":" + f.Path, "path": f.Path, "lang": f.Lang, "lines": f.Lines,
 			"hash": f.Hash, "test": f.Test, "partial": f.Partial, "stamp": stamp})
 	}
 	for _, s := range ix.Symbols {
+		words := s.Doc + " " + splitIdent(s.Path+" "+s.Signature+" "+s.Code)
+		if s.Test { // tests are found by name; indexing their text would double the work for most codebases
+			words = splitIdent(s.Path)
+		}
 		syms = append(syms, map[string]any{"id": s.ID, "file": "file:" + ix.Repo + ":" + s.Path, "hash": s.Hash, "p": map[string]any{
 			"name": s.Name, "qname": s.QName, "kind": s.Kind, "path": s.Path, "lang": s.Lang, "start": s.Start, "end": s.End,
 			"signature": s.Signature, "doc": s.Doc, "code": s.Code, "decorators": s.Decorators, "exported": s.Exported, "test": s.Test,
-			"repo_key": repoKey(ix.Repo), "stamp": stamp, "name_words": s.Name + " " + splitIdent(s.QName), "words": s.Doc + " " + splitIdent(s.Path+" "+s.Signature+" "+s.Code)}})
+			"repo_key": repoKey(ix.Repo), "rank": 0.0, "stamp": stamp, "name_words": s.Name + " " + splitIdent(s.QName), "words": words}})
 	}
-	if err := batch(`UNWIND $rows AS x MERGE (f:Entity {id:x.id}) SET f:File, f += x, f.repo=$repo`, files); err != nil {
+	fileQ := `UNWIND $rows AS x MERGE (f:Entity {id:x.id}) SET f:File, f += x, f.repo=$repo`
+	symQ := `UNWIND $rows AS x MERGE (s:Entity {id:x.id})
+		SET s:Symbol, s.embedding = CASE WHEN s.hash = x.hash THEN s.embedding ELSE null END, s += x.p, s.hash=x.hash, s.repo=$repo
+		WITH s, x MATCH (f:Entity {id:x.file}) MERGE (f)-[:CONTAINS]->(s)`
+	if fresh { // nothing to merge with
+		fileQ = `UNWIND $rows AS x CREATE (f:Entity:File) SET f = x, f.repo=$repo`
+		symQ = `UNWIND $rows AS x MATCH (f:Entity {id:x.file}) CREATE (s:Entity:Symbol) SET s = x.p, s.id=x.id, s.hash=x.hash, s.repo=$repo CREATE (f)-[:CONTAINS]->(s)`
+	}
+	if err := batch(fileQ, files); err != nil {
 		return err
 	}
-	// Embeddings survive re-indexing unless the symbol's own text changed.
-	if err := batch(`UNWIND $rows AS x MERGE (s:Entity {id:x.id})
-		SET s:Symbol, s.embedding = CASE WHEN s.hash = x.hash THEN s.embedding ELSE null END, s += x.p, s.hash=x.hash, s.repo=$repo`, syms); err != nil {
-		return err
-	}
-	for _, q := range []string{
-		`MATCH (n:Entity {repo:$repo}) WHERE n.stamp <> $stamp OR n:Component CALL (n) { DETACH DELETE n } IN TRANSACTIONS OF 2000 ROWS`,
-		`MATCH (:Entity {repo:$repo})-[e]->() CALL (e) { DELETE e } IN TRANSACTIONS OF 5000 ROWS`,
-	} {
+	sweep := func(q string) error {
+		if fresh {
+			return nil
+		}
 		s := drv.NewSession(ctx, neo4j.SessionConfig{})
+		defer s.Close(ctx)
 		res, err := s.Run(ctx, q, map[string]any{"repo": ix.Repo, "stamp": stamp})
 		if err == nil {
 			_, err = res.Consume(ctx)
 		}
-		s.Close(ctx)
-		if err != nil {
-			return err
-		}
+		return err
 	}
-	if err := batch(`UNWIND $rows AS x MATCH (f:Entity {id:x.file}), (s:Entity {id:x.id}) CREATE (f)-[:CONTAINS]->(s)`, syms); err != nil {
+	if err := sweep(`MATCH (:Entity {repo:$repo})-[e]->() CALL (e) { DELETE e } IN TRANSACTIONS OF 10000 ROWS`); err != nil {
+		return err
+	}
+	// Embeddings survive re-indexing unless the symbol's own text changed.
+	if err := batch(symQ, syms); err != nil {
+		return err
+	}
+	if err := sweep(`MATCH (n:Entity {repo:$repo}) WHERE n.stamp <> $stamp OR n:Component CALL (n) { DETACH DELETE n } IN TRANSACTIONS OF 2000 ROWS`); err != nil {
 		return err
 	}
 	var member []map[string]any
@@ -119,7 +161,14 @@ func store(ctx context.Context, uri, user, pass string, ix *Index) error {
 		return err
 	}
 	byType := map[string][]map[string]any{}
+	test := map[string]bool{}
+	for _, s := range ix.Symbols {
+		test[s.ID] = s.Test
+	}
 	for _, e := range ix.Edges {
+		if e.Type == "REFERENCES" && test[e.From] { // calls from tests matter; every name they mention does not
+			continue
+		}
 		a, b := e.From, e.To
 		if e.Type == "IMPORTS" || e.Type == "DEPENDS_ON" {
 			a = "file:" + strings.TrimSuffix(a, "#")

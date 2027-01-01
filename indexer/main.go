@@ -34,6 +34,7 @@ func build(root, repo string) (*Index, error) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			runtime.LockOSThread() // the parser's memory arena belongs to this thread
 			for i := range work {
 				src, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(paths[i])))
 				if err != nil {
@@ -75,6 +76,7 @@ func build(root, repo string) (*Index, error) {
 func main() {
 	repo := flag.String("repo", "", "repository name in the graph (default: directory name)")
 	jsonOut := flag.String("json", "", "write the index to this file")
+	graphOut := flag.String("graph", "", "write the call graph to this file as soon as parsing is done")
 	uri := flag.String("neo4j", "", "Neo4j bolt URI; credentials come from NEO4J_USER / NEO4J_PASSWORD")
 	flag.Parse()
 	fail := func(err error) { fmt.Fprintln(os.Stderr, "error:", err); os.Exit(1) }
@@ -100,6 +102,12 @@ func main() {
 		fail(fmt.Errorf("no supported source files in %s (Go, Python, JavaScript, TypeScript, Java, Rust, Markdown)", root))
 	}
 	parsed := time.Since(t0)
+	if *graphOut != "" {
+		if err := writeGraph(*graphOut, ix); err != nil {
+			fail(err)
+		}
+		fmt.Printf(`{"stage":"graph","ms":%d,"stats":%s}`+"\n", time.Since(t0).Milliseconds(), statsJSON(ix))
+	}
 	if *jsonOut != "" {
 		b, err := json.Marshal(ix)
 		if err == nil {

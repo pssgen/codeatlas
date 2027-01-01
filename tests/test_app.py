@@ -8,7 +8,7 @@ import zipfile
 import pytest
 from fastapi.testclient import TestClient
 
-from atlas import agent, jobs, models, pipeline, settings, sources
+from atlas import agent, graph, jobs, models, pipeline, settings, sources
 from atlas.db import AtlasError, run
 from atlas.server import app
 
@@ -18,6 +18,7 @@ def home(tmp_path, monkeypatch):
     """Keep tests away from the user's own codebases, settings and credential store."""
     vault = {}
     monkeypatch.setattr(sources, "CODEBASES", tmp_path / "codebases")
+    monkeypatch.setattr(graph, "DIR", tmp_path / "graphs")
     monkeypatch.setattr(settings, "FILE", tmp_path / "settings.json")
     monkeypatch.setattr(settings, "_store", lambda a, k: vault.update({a: k}) if k else vault.pop(a, None))
     monkeypatch.setattr(settings, "secret", lambda p, u: vault.get(settings._account(p, u)))
@@ -62,6 +63,13 @@ def test_upload_then_explore_then_remove(api):
     assert j["state"] == "done", j
     name, root = j["repo"], sources.CODEBASES / "atlas-test-up"
     assert name == "atlas-test-up" and sorted(p.name for p in root.iterdir()) == ["README.md", "main.py"]  # only source is written
+    assert j["graph"] and j["shown"] <= j["seconds"] + 1
+    start = api.get(f"/api/codebases/{name}/graph").json()
+    assert {n["name"] for n in start["nodes"]} >= {"main", "helper"} and [l["lines"] for l in start["links"]] == [[2]]
+    main = next(n["id"] for n in start["nodes"] if n["name"] == "main")
+    assert api.get(f"/api/codebases/{name}/graph/node/{main}").json()["callees"][0]["name"] == "helper"
+    assert api.post(f"/api/codebases/{name}/graph/expand", json={"id": main, "have": [main]}).json()["nodes"][1]["name"] == "helper"
+    assert api.get(f"/api/codebases/{name}/graph/node/9999").status_code == 400 and api.get("/api/codebases/..%5Cx/graph").status_code in (400, 404)
     assert [c["kind"] for c in api.get("/api/codebases").json()["codebases"] if c["name"] == name] == ["upload"]
     assert api.get(f"/api/codebases/{name}/architecture").json()["repo"] == name
     s = api.get(f"/api/codebases/{name}/symbol", params={"id": "helper"}).json()
