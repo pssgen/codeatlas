@@ -1,7 +1,8 @@
 40 questions over flask, chi, express
                             hit@1  hit@5  hit@10   MRR    ms
-text only                     50%    78%     80%   0.60    55
-vectors only                  52%    88%     88%   0.66   323
-text+vectors                  55%    82%     92%   0.67   376
-+ names                       55%    82%     92%   0.67   624
-+ implementations (default)   55%    85%     90%   0.68   765
+text only                     55%    78%     82%   0.64   117
+vectors only                  52%    88%     88%   0.66   507
+text+vectors                  55%    85%     92%   0.67   345
++ names                       55%    85%     92%   0.67   291
++ coverage                    60%    90%     92%   0.71   171
++ implementations (default)   60%    90%     92%   0.71   174

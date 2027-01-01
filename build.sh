@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the Go indexer. Tree-sitter needs a C compiler; without one, zig from the Python venv is used.
+# Builds the Go indexer and the web interface. Tree-sitter needs a C compiler; without one, zig from the Python venv is used.
 set -e
 cd "$(dirname "$0")"
 export CGO_ENABLED=1
@@ -10,3 +10,4 @@ if ! command -v gcc >/dev/null && ! command -v clang >/dev/null; then
   esac
 fi
 cd indexer && go build -o "../bin/atlas-index$(go env GOEXE)" . && echo "built bin/atlas-index$(go env GOEXE)"
+cd ../web && npm ci --silent && npm run build --silent >/dev/null && echo "built the web interface"

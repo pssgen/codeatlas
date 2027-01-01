@@ -7,6 +7,8 @@ dependencies = [
   "anthropic>=2.25,<3",
   "fastapi>=0.170",
   "fastembed>=0.10",
+  "httpx>=0.28",
+  "keyring>=25",
   "neo4j>=6.4,<7",
   "networkx>=3.4",
   "numpy>=2",
@@ -14,7 +16,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest", "httpx", "jedi", "ziglang"]
+dev = ["pytest", "jedi", "ziglang"]
 
 [project.scripts]
 atlas = "atlas.cli:main"
@@ -27,4 +29,4 @@ build-backend = "setuptools.build_meta"
 packages = ["atlas"]
 
 [tool.setuptools.package-data]
-atlas = ["static/*"]
+atlas = ["static/**"]

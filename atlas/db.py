@@ -8,7 +8,7 @@ ROOT = Path(__file__).resolve().parent.parent
 URI = os.environ.get("NEO4J_URI", "bolt://127.0.0.1:7688")
 USER = os.environ.get("NEO4J_USER", "neo4j")
 PASSWORD = os.environ.get("NEO4J_PASSWORD", "codeatlas-local")
-DATA = Path(os.environ.get("ATLAS_DATA", ROOT / "data"))
+HOME = Path(os.environ.get("ATLAS_HOME", Path.home() / ".codeatlas"))  # settings and fetched codebases; outside any repository
 
 
 class AtlasError(Exception):
@@ -33,7 +33,7 @@ def run(query, **params):
 
 def repos():
     return run("MATCH (r:Repo) RETURN r.name AS name, r.root AS root, r.commit AS commit, r.status AS status, "
-               "r.files AS files, r.symbols AS symbols, r.stats AS stats, r.indexed_at AS indexed_at ORDER BY name")
+               "r.files AS files, r.symbols AS symbols, r.stats AS stats, r.indexed_at AS indexed_at, r.source AS source ORDER BY name")
 
 
 def require_repo(name=None):

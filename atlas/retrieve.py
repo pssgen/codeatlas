@@ -1,16 +1,47 @@
 """Symbol-level hybrid retrieval: full-text + embeddings + exact names, fused; interface hits bring their implementations."""
 import hashlib
+import math
 import os
 import re
+import threading
+import time
 from functools import lru_cache
 
-from .db import DATA, ROOT, run, split_ident
+import numpy as np
+
+from .db import ROOT, run, split_ident
 
 EMBED_MODEL = os.environ.get("ATLAS_EMBED_MODEL", "BAAI/bge-small-en-v1.5")
 # Includes every stop word of the index analyser: a query made only of those would match everything.
 STOP = set("but if no not such they a an and are as at be by can do does for from how i in into is it its me my of on or that the their them then there these this to "
            "was what when where which who why will with you your explain show tell happens work works code repo repository codebase find implemented "
-           "implementation handle handled".split())
+           "implementation handle handled function functions method methods class classes type types file files".split())
+# Questions describe behaviour; code names the mechanism. Each row is one concept in everyday and in programming words.
+CONCEPTS = [row.split() for row in """rank ranks ranking ranked prioritize priority sort sorted order ordering compare severity score
+    delete remove erase destroy drop purge
+    create build construct new make
+    fetch download request get retrieve load
+    store save persist write insert put
+    validate check verify ensure assert
+    start launch begin boot run serve listen init
+    stop shutdown close terminate cancel kill
+    retry backoff attempt
+    limit throttle quota rate max
+    login authenticate auth credentials token signin
+    parse decode unmarshal deserialize read
+    serialize encode marshal dump format
+    error fail failure exception panic recover
+    log print report trace
+    send emit publish dispatch notify
+    receive consume subscribe handler listener
+    schedule cron timer interval ticker
+    convert transform map translate
+    combine merge join aggregate chain compose
+    filter select exclude match
+    choose pick select decide
+    config settings options preferences environment env
+    cache memoize memo""".split("\n")]
+W = 0.1  # weight of coverage(), chosen on eval/questions.json
 FIELDS = ("s.id AS id, s.name AS name, s.qname AS qname, s.kind AS kind, s.path AS path, s.start AS start, s.end AS end, "
           "s.signature AS signature, s.doc AS doc, s.test AS test, s.rank AS rank")
 
@@ -18,7 +49,15 @@ FIELDS = ("s.id AS id, s.name AS name, s.qname AS qname, s.kind AS kind, s.path 
 @lru_cache(maxsize=1)
 def _model():
     from fastembed import TextEmbedding
-    return TextEmbedding(EMBED_MODEL, cache_dir=str(ROOT / "models"))
+    return TextEmbedding(EMBED_MODEL, cache_dir=str(ROOT / "models"), threads=int(os.environ.get("ATLAS_EMBED_THREADS", 0)) or None)
+
+
+def preload():
+    """Load the query model ahead of the first search."""
+    try:
+        list(_model().query_embed(["warm up"]))
+    except Exception:  # offline before the first download: search by name and text still works
+        pass
 
 
 def embed_repo(repo, progress=lambda done, total: None):
@@ -30,9 +69,9 @@ def embed_repo(repo, progress=lambda done, total: None):
                "ORDER BY coalesce(s.rank, 0) DESC", r=repo)
     texts = [f"{x['kind']} {x['qname']} ({split_ident(x['qname'])}) in {x['path']}\n{(x['doc'] or '')[:350]}\n{(x['code'] or '')[:450]}" for x in rows]
     # Most important symbols first, saved in chunks: an interrupted run is already useful and resumes where it stopped.
-    for at in range(0, len(rows), 128):
-        chunk = sorted(range(at, min(at + 128, len(rows))), key=lambda i: len(texts[i]))  # similar lengths: less padding
-        vecs = _model().embed([texts[i] for i in chunk], batch_size=32)
+    for at in range(0, len(rows), 48):
+        chunk = sorted(range(at, min(at + 48, len(rows))), key=lambda i: len(texts[i]))  # similar lengths: less padding
+        vecs = _model().embed([texts[i] for i in chunk], batch_size=16)
         run("UNWIND $b AS x MATCH (s:Entity {id:x.id}) SET s.embedding=x.v, s.embed_model=$m", m=model,
             b=[{"id": rows[i]["id"], "v": [float(z) for z in v]} for i, v in zip(chunk, vecs)])
         progress(at + len(chunk), len(rows))
@@ -48,19 +87,90 @@ def fulltext(repo, q, n=40):
     if not words:
         return []
     key = "r" + hashlib.sha256(repo.encode()).hexdigest()[:16]  # repoKey in indexer/store.go
-    t = " ".join(f'"{w}"' for w in words)  # quoted: AND/OR/NOT are words here, not operators
+    weight = dict.fromkeys(words, 1.0)
+    for w in words:
+        for row in CONCEPTS:
+            if w in row:
+                for other in row:
+                    weight.setdefault(other, 0.35)
+    # The index spans every codebase, so its own word statistics call "gpu" rare inside a GPU project. Weigh by this codebase instead.
+    stats = {r["w"]: r["n"] for r in run(
+        "UNWIND $ws AS w CALL (w) { CALL db.index.fulltext.queryNodes('code_text', '+repo_key:' + $k + ' +(name_words:\"' + w + '\" doc:\"' + w + '\" words:\"' + w + '\")') "
+        "YIELD node RETURN count(node) AS n } RETURN w, n", ws=list(weight), k=key)}
+    total = max(run("MATCH (r:Repo {name:$r}) RETURN r.symbols AS n", r=repo)[0]["n"] or 1, 1)
+    t = " ".join(f'"{w}"^{max(x * math.log(1 + total / stats[w]) / math.log(1 + total), 0.01):.3f}' for w, x in weight.items() if stats.get(w))  # quoted: AND/OR/NOT are plain words
+    if not t:
+        return []
     return run(f"CALL db.index.fulltext.queryNodes('code_text', $q, {{limit:$n}}) YIELD node AS s, score RETURN {FIELDS}, score",
                q=f"+repo_key:{key} +(name_words:({t})^2 doc:({t})^2 words:({t})^0.5)", n=n)
 
 
+def _stem(w):
+    for end in ("ings", "ing", "ies", "ed", "es", "s"):
+        if w.endswith(end) and len(w) - len(end) >= 3:
+            return w[:-len(end)] + ("y" if end == "ies" else "")
+    return w
+
+
+def concepts(q):
+    """The question's distinct ideas: for each word, its stem and the stems of related programming words."""
+    return [(_stem(w), {_stem(o) for row in CONCEPTS if w in row for o in row} - {_stem(w)}) for w in _words(q)]
+
+
+def coverage(repo, q, ids):
+    """How much of the question each symbol's own text covers, 0-1. Ideas that are rare among the candidates count for more."""
+    ideas = concepts(q)
+    texts = {r["id"]: set(map(_stem, (r["t"] or "").lower().split())) for r in run(
+        "UNWIND $ids AS i MATCH (s:Entity {id:i}) RETURN i AS id, s.name_words + ' ' + s.words AS t", ids=ids)}
+    hit = {i: [1.0 if w in t else 0.7 if near & t else 0.0 for w, near in ideas] for i, t in texts.items()}
+    weight = [math.log(1 + len(hit) / (1 + sum(h[k] > 0 for h in hit.values()))) for k in range(len(ideas))]
+    return {i: sum(x * w for x, w in zip(h, weight)) / (sum(weight) or 1) for i, h in hit.items()}
+
+
+def best_lines(code, start, q, n=3):
+    """The lines of a symbol that mention the most ideas from the question."""
+    ideas, rows = concepts(q), []
+    for i, l in enumerate((code or "").split("\n")):
+        t = set(map(_stem, split_ident(l).split()))
+        if s := sum(1.0 if w in t else 0.6 if near & t else 0 for w, near in ideas):
+            rows.append((-s, start + i, l.strip()[:160]))
+    return sorted((l, t) for _, l, t in sorted(rows)[:n])
+
+
+_matrix = {}  # repo -> (stamp, ids, unit vectors)
+_matrix_lock = threading.Lock()
+
+
+def _vectors(repo):
+    """This codebase's vectors, kept in memory: an exact scan takes about a millisecond. Vectors of another embedding model are ignored."""
+    stamp = run("MATCH (r:Repo {name:$r}) OPTIONAL MATCH (s:Symbol {repo:$r, embed_model:$m}) WHERE s.embedding IS NOT NULL RETURN r.indexed_at AS t, count(s) AS n", r=repo, m=EMBED_MODEL)[0]
+    with _matrix_lock:
+        old = _matrix.get(repo)
+        # while embedding is still running, reload only when it has grown noticeably
+        if old and old[0][0] == stamp["t"] and old[0][1] <= stamp["n"] <= old[0][1] * 1.2:
+            return old
+        rows = run("MATCH (s:Symbol {repo:$r, embed_model:$m}) WHERE s.embedding IS NOT NULL RETURN s.id AS id, s.embedding AS v", r=repo, m=EMBED_MODEL) if stamp["n"] else []
+        m = np.array([r["v"] for r in rows], dtype=np.float32) if rows else np.zeros((0, 1), np.float32)
+        if len(m):
+            m /= np.linalg.norm(m, axis=1, keepdims=True) + 1e-9
+        _matrix[repo] = ((stamp["t"], stamp["n"]), [r["id"] for r in rows], m)
+        while len(_matrix) > 4:
+            _matrix.pop(next(iter(_matrix)))
+        return _matrix[repo]
+
+
 def vector(repo, q, n=40):
-    # Exact scan: a shared vector index cannot pre-filter by repository and would lose recall when several are loaded.
-    # Vectors from another embedding model are ignored: they are not comparable.
-    if not run("MATCH (s:Symbol {repo:$r, embed_model:$m}) WHERE s.embedding IS NOT NULL RETURN 1 AS x LIMIT 1", r=repo, m=EMBED_MODEL):
+    _, ids, m = _vectors(repo)
+    if not ids:
         return []
-    v = next(iter(_model().query_embed([q])))
-    return run(f"MATCH (s:Symbol {{repo:$r}}) WHERE s.embedding IS NOT NULL AND s.embed_model = $m WITH s, vector.similarity.cosine(s.embedding, $v) AS score "
-               f"ORDER BY score DESC LIMIT $n RETURN {FIELDS}, score", r=repo, v=[float(z) for z in v], n=n, m=EMBED_MODEL)
+    try:
+        v = np.asarray(next(iter(_model().query_embed([q]))), dtype=np.float32)
+    except Exception:  # the model could not be downloaded: the other signals still work
+        return []
+    sims = m @ (v / (np.linalg.norm(v) + 1e-9))
+    best = np.argsort(-sims)[:n]
+    rows = {r["id"]: r for r in run(f"UNWIND $ids AS i MATCH (s:Entity {{id:i}}) WHERE s:Symbol RETURN {FIELDS}", ids=[ids[i] for i in best])}
+    return [dict(rows[ids[i]], score=float(sims[i])) for i in best if ids[i] in rows]
 
 
 def mentioned(repo, text):
@@ -69,7 +179,7 @@ def mentioned(repo, text):
     bare = re.sub(r"`[^`]*`", " ", text)
     for m in re.finditer(r"[A-Za-z_$][\w$]*(?:(?:\.|::)[A-Za-z_$][\w$]*)*(\(\))?", bare):
         w = m.group(0).removesuffix("()")
-        if m.group(1) or "." in w or "::" in w or "_" in w.strip("_") or re.search(r"[a-z0-9][A-Z]", w) or (w[0].isupper() and m.start() > 0):
+        if m.group(1) or "." in w or "::" in w or "_" in w.strip("_") or re.search(r"[a-z0-9][A-Z]", w) or (w[0].isupper() and not w.isupper() and m.start() > 0):
             names.append(w)
     out = []
     for n in dict.fromkeys(names):
@@ -92,7 +202,21 @@ def find(repo, name, limit=8):
                r=repo, n=name, last=last, k=limit)
 
 
-def search(repo, q, k=10, use=("text", "vector", "names", "graph"), kinds=None):
+_recent = {}
+
+
+def search(repo, q, k=10, use=("text", "vector", "names", "coverage", "graph"), kinds=None):
+    """`rank`, remembered for a few seconds: answering one question looks the same thing up several times."""
+    key, now = (repo, q, use), time.monotonic()
+    got = _recent.get(key)
+    if not got or now - got[0] > 20:
+        for old in [x for x, v in list(_recent.items()) if now - v[0] > 20]:
+            _recent.pop(old, None)
+        got = _recent[key] = (now, rank(repo, q, use))
+    return [h for h in got[1] if not kinds or h["kind"] in kinds][:k]
+
+
+def rank(repo, q, use):
     """Reciprocal-rank fusion of the retrievers named in `use`."""
     hits, score, why = {}, {}, {}
 
@@ -114,6 +238,10 @@ def search(repo, q, k=10, use=("text", "vector", "names", "graph"), kinds=None):
             score[i] *= 0.4
         if h["kind"] in ("file", "doc", "variable", "constant"):
             score[i] *= 0.7
+    if "coverage" in use and score:
+        top = sorted(score, key=score.get, reverse=True)[:40]
+        for i, c in coverage(repo, q, top).items():
+            score[i] += W * c * (0.7 if hits[i]["kind"] in ("file", "doc", "variable", "constant") else 1) * (0.4 if hits[i]["test"] and not tests else 1)
     if "graph" in use and score:
         top = sorted(score, key=score.get, reverse=True)[:5]
         # An interface method is a promise; the implementations are where it is kept.
@@ -125,4 +253,4 @@ def search(repo, q, k=10, use=("text", "vector", "names", "graph"), kinds=None):
                 score[r["id"]] = score[src] * 0.95
                 why.setdefault(r["id"], []).append("implements")
     out = [dict(hits[i], score=round(score[i], 4), why=why[i]) for i in sorted(score, key=score.get, reverse=True)]
-    return [h for h in out if not kinds or h["kind"] in kinds][:k]
+    return out[:60]

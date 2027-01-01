@@ -1,107 +1,334 @@
-"""Local web API and UI. Binds to localhost; all endpoints are read-only."""
+"""Local web API and UI. Binds to localhost only."""
 import json
+import logging
 import queue
+import tempfile
 import threading
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Literal
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import agent, arch, retrieve
+from . import agent, arch, jobs, models, pipeline, retrieve, settings, sources
 from .db import AtlasError, repos, require_repo, run
 from .tools import Toolbox
 
-app = FastAPI(title="CodeAtlas", docs_url=None, redoc_url=None)
+STATIC = Path(__file__).parent / "static"
+log = logging.getLogger("atlas")
+
+
+@asynccontextmanager
+async def lifespan(_):
+    def start():
+        try:
+            jobs.resume()
+        except AtlasError:
+            pass  # the UI reports that the database is down
+        retrieve.preload()
+    threading.Thread(target=start, daemon=True).start()
+    yield
+    for j in list(jobs.JOBS.values()):
+        j.cancel.set()
+
+
+app = FastAPI(title="CodeAtlas", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+
+
+@app.middleware("http")
+async def same_site(req: Request, call_next):
+    """Other websites must not be able to drive this local server through the user's browser."""
+    if req.method not in ("GET", "HEAD"):
+        origin = req.headers.get("origin")
+        if (origin and urlsplit(origin).hostname not in ("127.0.0.1", "localhost")) or req.headers.get("sec-fetch-site") == "cross-site":
+            return JSONResponse({"error": "Requests from other sites are not allowed."}, 403)
+    res = await call_next(req)
+    res.headers["X-Content-Type-Options"] = "nosniff"
+    res.headers["X-Frame-Options"] = "DENY"
+    res.headers["Content-Security-Policy"] = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; frame-ancestors 'none'"
+    return res
+
+
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver"])  # blocks DNS rebinding
+
+
+@app.exception_handler(jobs.Duplicate)
+def duplicate(_: Request, e: jobs.Duplicate):
+    return JSONResponse({"error": str(e), "code": "duplicate", "repo": e.repo}, 409)
 
 
 @app.exception_handler(AtlasError)
 def atlas_error(_: Request, e: AtlasError):
-    return JSONResponse({"error": str(e)}, 400)
+    down = "Neo4j" in str(e)
+    return JSONResponse({"error": str(e), "code": "database" if down else "error"}, 503 if down else 400)
 
 
-@app.get("/")
-def home():
-    return FileResponse(Path(__file__).parent / "static" / "index.html")
+@app.exception_handler(RequestValidationError)
+def invalid(_: Request, e: RequestValidationError):
+    # The default handler echoes the submitted body, which may hold an API key.
+    return JSONResponse({"error": "The request was not valid: " + ", ".join(str(x["loc"][-1]) for x in e.errors())}, 422)
 
 
-@app.get("/api/repos")
-def list_repos():
-    return [r for r in repos() if r["status"] == "ready"]
+# --- codebases
+
+def card(r):
+    s = sources.describe(r["source"])
+    return {"name": r["name"], "status": r["status"], "files": r["files"], "symbols": r["symbols"], "indexed_at": r["indexed_at"], "kind": s.get("kind", "folder"),
+            "origin": s.get("url") or s.get("file") or r["root"], "langs": {k: v for k, v in (json.loads(r["stats"] or "{}").get("langs") or {}).items() if k != "markdown"}}
 
 
-@app.get("/api/{repo}/architecture")
+@app.get("/api/codebases")
+def list_codebases():
+    return {"codebases": [card(r) for r in repos()], "jobs": [j.public() for j in jobs.JOBS.values() if j.state in ("queued", "running", "failed") or j.search is not None]}
+
+
+class AddGit(BaseModel):
+    url: str = Field(min_length=1, max_length=2000)
+
+
+class AddFolder(BaseModel):
+    path: str = Field(min_length=1, max_length=4000)
+
+
+@app.post("/api/codebases/git", status_code=202)
+def add_git(body: AddGit):
+    return jobs.add_git(body.url).public()
+
+
+@app.post("/api/codebases/folder", status_code=202)
+def add_folder(body: AddFolder):
+    return jobs.add_folder(body.path).public()
+
+
+@app.post("/api/codebases/upload", status_code=202)
+async def add_upload(req: Request, filename: str):
+    """The request body is the ZIP itself, streamed to disk so its size is checked as it arrives."""
+    await run_in_threadpool(repos)  # fail before the upload when the database is down
+    size, done = 0, False
+    with tempfile.NamedTemporaryFile(prefix="atlas-", suffix=".zip", delete=False) as f:
+        try:
+            async for chunk in req.stream():
+                size += len(chunk)
+                if size > sources.MAX_UPLOAD:
+                    raise AtlasError("The upload is larger than 500 MB. Leave out build output and dependencies, or add it as a local folder.")
+                f.write(chunk)
+            if not size:
+                raise AtlasError("The upload was empty.")
+            done = True
+        finally:
+            f.close()
+            if not done:
+                Path(f.name).unlink(missing_ok=True)
+    return jobs.add_upload(f.name, filename[:300]).public()
+
+
+@app.get("/api/folders")
+def folders(path: str = ""):
+    return sources.folders(path or None)
+
+
+@app.get("/api/jobs/{id}")
+def job(id: str):
+    if id not in jobs.JOBS:
+        raise HTTPException(404, "That job no longer exists.")
+    return jobs.JOBS[id].public()
+
+
+@app.delete("/api/jobs/{id}")
+def cancel(id: str):
+    if j := jobs.JOBS.get(id):
+        if j.state in ("queued", "running"):
+            j.cancel.set()
+        else:
+            jobs.JOBS.pop(id, None)
+    return {"ok": True}
+
+
+@app.delete("/api/codebases/{repo}")
+def remove(repo: str):
+    if repo not in [r["name"] for r in repos()]:
+        raise HTTPException(404, "No such codebase.")
+    jobs.stop_for(repo)
+    pipeline.remove(repo)
+    return {"ok": True}
+
+
+@app.post("/api/codebases/{repo}/refresh", status_code=202)
+def refresh(repo: str):
+    r = next((r for r in repos() if r["name"] == repo), None)
+    if not r:
+        raise HTTPException(404, "No such codebase.")
+    s = sources.describe(r["source"])
+    return jobs.refresh(repo, r["root"], s or {"kind": "folder", "path": r["root"]}).public()
+
+
+# --- model settings
+
+class ModelForm(BaseModel):
+    provider: str = Field(max_length=40)
+    model: str = Field("", max_length=200)
+    base_url: str | None = Field(None, max_length=500)
+    api_key: str | None = Field(None, max_length=1000, repr=False)
+
+    def args(self):
+        return self.provider, self.model, self.base_url, self.api_key
+
+
+@app.get("/api/settings")
+def get_settings():
+    return settings.public()
+
+
+@app.put("/api/settings")
+def put_settings(f: ModelForm):
+    settings.save(*f.args())
+    return settings.public()
+
+
+@app.post("/api/settings/models")
+def list_models(f: ModelForm):
+    return {"models": models.available(settings.resolve(*f.args()))}
+
+
+@app.post("/api/settings/test")
+def test_model(f: ModelForm):
+    return models.check(settings.resolve(*f.args()))
+
+
+@app.post("/api/settings/warm", status_code=202)
+def warm_model():
+    if m := settings.active():
+        threading.Thread(target=models.warm, args=(m,), daemon=True).start()
+    return {"ok": True}
+
+
+@app.delete("/api/settings/keys/{provider}")
+def delete_key(provider: str):
+    settings.forget_key(provider)
+    return settings.public()
+
+
+# --- exploring one codebase
+
+@app.get("/api/codebases/{repo}/architecture")
 def architecture(repo: str):
     require_repo(repo)
     return arch.load(repo)
 
 
-@app.get("/api/{repo}/component")
+@app.get("/api/codebases/{repo}/component")
 def component(repo: str, name: str):
     fs = run("MATCH (f:File {repo:$r, component:$c}) OPTIONAL MATCH (f)-[:CONTAINS]->(s:Symbol) WHERE s.kind IN ['class','struct','interface','trait','function','enum','type','record','method'] "
              "AND NOT (:Symbol)-[:HAS_MEMBER]->(s) WITH f, s ORDER BY s.rank DESC RETURN f.path AS path, f.lines AS lines, "
              "[x IN collect(s)[..12] | {id:x.id, name:x.qname, kind:x.kind, start:x.start}] AS symbols ORDER BY lines DESC", r=repo, c=name)
     if not fs:
-        raise HTTPException(404, "No such component")
+        raise HTTPException(404, "No such component.")
     return fs
 
 
-@app.get("/api/{repo}/search")
-def search(repo: str, q: str, k: int = 12):
+@app.get("/api/codebases/{repo}/search")
+def search(repo: str, q: str, k: int = 20):
     require_repo(repo)
-    return retrieve.search(repo, q[:500], k=min(max(k, 1), 30))
+    return retrieve.search(repo, q[:500], k=min(max(k, 1), 50))
 
 
-@app.get("/api/{repo}/symbol")
+@app.get("/api/codebases/{repo}/symbol")
 def symbol(repo: str, id: str):
     found = retrieve.find(repo, id, 1)
     if not found:
-        raise HTTPException(404, "No such symbol")
+        raise HTTPException(404, "No such symbol.")
     s = found[0]
     try:
-        s["code"] = Toolbox(repo)._lines(s["path"], s["start"], min(s["end"], s["start"] + 399))
+        s["code"] = Toolbox(repo).source(s["path"], s["start"], min(s["end"], s["start"] + 399))
     except LookupError as e:
-        s["code"] = str(e)
+        s["code"], s["problem"] = None, str(e)
     rel = lambda pat: run(f"MATCH {pat} WHERE o.id <> $i RETURN o.id AS id, o.qname AS name, o.path AS path, o.start AS start, o.test AS test, type(e) AS type, e.conf AS conf, e.lines AS lines "
                           "ORDER BY o.test, e.conf < 0.9, e.lines[0] LIMIT 60", i=s["id"])
     s["out"] = rel("(:Entity {id:$i})-[e:CALLS|EXTENDS|IMPLEMENTS]->(o:Symbol)")
     s["in"] = rel("(:Entity {id:$i})<-[e:CALLS|EXTENDS|IMPLEMENTS|REFERENCES]-(o:Symbol)")
-    s["members"] = run("MATCH (:Entity {id:$i})-[:HAS_MEMBER]->(o:Symbol) RETURN o.id AS id, o.qname AS name, o.path AS path, o.start AS start ORDER BY start", i=s["id"])
+    s["members"] = run("MATCH (:Entity {id:$i})-[:HAS_MEMBER]->(o:Symbol) RETURN o.id AS id, o.name AS name, o.path AS path, o.start AS start ORDER BY start", i=s["id"])
     return s
 
 
-@app.get("/api/{repo}/lines")
+@app.get("/api/codebases/{repo}/lines")
 def lines(repo: str, path: str, start: int, end: int):
+    first = max(1, start - 6)
     try:
-        return {"code": Toolbox(repo)._lines(path, max(1, start - 4), min(end + 8, start + 200))}
+        return {"path": path, "start": first, "code": Toolbox(repo).source(path, first, min(end + 12, start + 300))}
     except LookupError as e:
         raise HTTPException(404, str(e)) from e
 
 
+class Turn(BaseModel):
+    question: str = Field(max_length=4000)
+    answer: str = Field(max_length=20000)
+
+
 class Ask(BaseModel):
-    question: str = Field(min_length=3, max_length=4000)
-    llm: Literal["auto", "claude", "ollama", "none"] = "auto"
+    question: str = Field(min_length=2, max_length=4000)
+    history: list[Turn] = Field([], max_length=6)
+    fresh: bool = False  # skip the cache
 
 
-@app.post("/api/{repo}/ask")
+@app.post("/api/codebases/{repo}/ask")
 def ask(repo: str, body: Ask):
-    """Streams newline-delimited JSON: progress events, then one result or error."""
+    """Streams newline-delimited JSON: progress and text as they happen, then one result or error."""
     require_repo(repo)
-    q = queue.Queue()
+    m = settings.active()
+    if not m:
+        return JSONResponse({"error": "No model is set up yet.", "code": "no_model"}, 409)
+    q, stop = queue.Queue(), threading.Event()
+
+    def emit(e):
+        if stop.is_set():
+            raise sources.Cancelled
+        q.put(e)
 
     def work():
         try:
-            q.put({"type": "result", **agent.ask(repo, body.question, body.llm, q.put)})
+            q.put({"type": "result", **agent.ask(repo, body.question, models.backend(m), emit, [(t.question, t.answer) for t in body.history], body.fresh)})
+        except sources.Cancelled:
+            pass
         except AtlasError as e:
             q.put({"type": "error", "error": str(e)})
-        except Exception as e:
-            q.put({"type": "error", "error": f"Internal error: {type(e).__name__}"})
-            raise
+        except Exception:
+            log.exception("answering failed")
+            q.put({"type": "error", "error": "Something went wrong while answering. The details are in the server log."})
         finally:
             q.put(None)
 
-    threading.Thread(target=work, daemon=True).start()
-    return StreamingResponse((json.dumps(e) + "\n" for e in iter(q.get, None)), media_type="application/x-ndjson")
+    def stream():
+        threading.Thread(target=work, daemon=True).start()
+        try:
+            for e in iter(q.get, None):
+                yield json.dumps(e) + "\n"
+        finally:
+            stop.set()  # the browser went away or pressed Stop
+
+    return StreamingResponse(stream(), media_type="application/x-ndjson")
+
+
+# --- the UI
+
+@app.exception_handler(HTTPException)
+def http_error(_: Request, e: HTTPException):
+    return JSONResponse({"error": e.detail}, e.status_code)
+
+
+if (STATIC / "assets").is_dir():
+    app.mount("/assets", StaticFiles(directory=STATIC / "assets"))
+
+
+@app.get("/{path:path}")
+def ui(path: str):
+    if path.startswith("api/"):
+        raise HTTPException(404, "Not found.")
+    if (STATIC / "index.html").is_file():
+        return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-cache"})
+    return HTMLResponse("<p>The web interface has not been built. Run <code>bash build.sh</code> and reload.</p>", 503)

@@ -1,5 +1,7 @@
 """The agent's read-only tools over the graph. Everything they show is recorded, so citations can be checked against it."""
+import hashlib
 from collections import defaultdict
+from pathlib import Path
 
 from . import arch, retrieve
 from .db import run
@@ -27,24 +29,28 @@ class Toolbox:
         found = self._find(name)
         return found[0], [f for f in found[1:] if f["name"] == found[0]["name"]]
 
-    def _lines(self, path, start, end):
-        """Source text comes from the index, so line numbers always match the graph even if the working tree moved on."""
-        from pathlib import Path
+    def source(self, path, start, end):
+        """Plain source lines of an indexed file. Paths are looked up in the index, so nothing else on disk is reachable."""
         f = run("MATCH (r:Repo {name:$r}), (f:File {repo:$r, path:$p}) RETURN r.root AS root, f.lines AS lines, f.hash AS hash", r=self.repo, p=path)
         if not f:
             raise LookupError(f"{path!r} is not an indexed file.")
-        import hashlib
         p = Path(f[0]["root"]) / path
         if p.is_symlink() or not p.is_file():
-            raise LookupError(f"{path} no longer exists on disk; re-index the repository.")
+            raise LookupError(f"{path} no longer exists on disk. Index the codebase again.")
         raw = p.read_bytes()
-        note = "" if hashlib.sha256(raw).hexdigest()[:16] == f[0]["hash"] else "(file changed since indexing; line numbers may be off)\n"
+        self.stale = hashlib.sha256(raw).hexdigest()[:16] != f[0]["hash"]
         text = raw.decode("utf8", "replace").split("\n")
-        start, end = max(1, start), min(end, f[0]["lines"])
+        start, end = max(1, start), min(end, f[0]["lines"], len(text))
         if end < start:
             raise LookupError(f"{path} has {f[0]['lines']} lines.")
-        self._saw(path, start, end)
-        return note + "\n".join(f"{i:5}| {text[i - 1].rstrip()}" for i in range(start, min(end, len(text)) + 1))
+        return "\n".join(l.rstrip() for l in text[start - 1:end])
+
+    def _lines(self, path, start, end):
+        """The same, numbered for the model and recorded as seen."""
+        code = self.source(path, start, end).split("\n")
+        start = max(1, start)
+        self._saw(path, start, start + len(code) - 1)
+        return ("(file changed since indexing; line numbers may be off)\n" if self.stale else "") + "\n".join(f"{i:5}| {l}" for i, l in enumerate(code, start))
 
     # --- tools
 
@@ -62,9 +68,14 @@ class Toolbox:
         if not hits:
             return "No matches."
         out = []
+        code = {r["id"]: r["c"] for r in run("UNWIND $ids AS i MATCH (s:Entity {id:i}) RETURN i AS id, s.code AS c", ids=[h["id"] for h in hits])}
         for h in hits:
-            self._saw(h["path"], h["start"], h["end"])
+            self._saw(h["path"], h["start"])
             out.append(f"- {h['qname']} ({h['kind']}) [{LOC(h)}]\n    {h['signature'][:200]}" + (f"\n    {' '.join(h['doc'].split())[:200]}" if h["doc"] else ""))
+            if h["kind"] not in ("file", "doc"):  # a file entry's text is not contiguous
+                for n, text in retrieve.best_lines(code[h["id"]], h["start"], query):
+                    self._saw(h["path"], n)
+                    out.append(f"    {n}| {text}")
         return "\n".join(out)
 
     def read_symbol(self, name, max_lines=120):

@@ -10,7 +10,7 @@ from atlas.retrieve import search
 
 Q = json.loads((Path(__file__).parent / "questions.json").read_text("utf8"))
 CONFIGS = {"text only": ("text",), "vectors only": ("vector",), "text+vectors": ("text", "vector"), "+ names": ("text", "vector", "names"),
-           "+ implementations (default)": ("text", "vector", "names", "graph")}
+           "+ coverage": ("text", "vector", "names", "coverage"), "+ implementations (default)": ("text", "vector", "names", "coverage", "graph")}
 repos = [a for a in sys.argv[1:] if a != "-v"] or list(Q)
 n = sum(len(Q[r]) for r in repos)
 print(f"{n} questions over {', '.join(repos)}\n{'':28}hit@1  hit@5  hit@10   MRR    ms")
