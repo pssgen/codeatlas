@@ -20,6 +20,7 @@ INDEXER = ROOT / "bin" / ("atlas-index.exe" if os.name == "nt" else "atlas-index
 FUNCS = {"function", "method", "macro"}
 TYPES = {"class", "struct", "record", "enum", "trait", "interface", "type"}
 GUESS = 0.9
+VERSION = 2  # of the indexer's graph file, see indexer/graph.go
 
 
 def file(repo):
@@ -49,7 +50,7 @@ def save_arch(repo, arch):
 
 
 def forget(repo):
-    for p in (file(repo), DIR / f"{repo}.arch.json"):
+    for p in (file(repo), DIR / f"{repo}.arch.json", DIR / f"{repo}.vectors.npz"):
         p.unlink(missing_ok=True)
     with _lock:
         _loaded.pop(repo, None)
@@ -85,7 +86,7 @@ class CallGraph:
             if old is None or (old[0] != "call" and kind == "call"):
                 links[a, b] = [kind, conf, lines]
             elif old[0] == kind:
-                links[a, b] = [kind, max(conf, old[1]), sorted({*old[2], *lines})[:12]]
+                links[a, b] = [kind, max(conf, old[1]), sorted({*old[2], *lines})]
         for a, b, k, _, _ in g["edges"] or []:  # interface method -> the methods that implement it
             if k in "ie" and (k == "i" or N[b][2] in ("interface", "trait")):
                 for name, m in members[b].items():
@@ -96,6 +97,10 @@ class CallGraph:
         for m, p in owner.items():
             if N[m][2] in FUNCS and N[p][2] in FUNCS and m not in reached:
                 links[p, m] = ["callback", 1.0, [N[m][4]]]
+        self.bases = defaultdict(list)  # class -> classes and interfaces it builds on
+        for a, b, k, conf, _ in g["edges"] or []:
+            if k in "ei" and a != b:
+                self.bases[a].append(b)
         self.owner = owner
         self.links = links
         self.out, self.inn = defaultdict(list), defaultdict(list)
@@ -104,7 +109,14 @@ class CallGraph:
             self.inn[b].append(a)
         for a in self.out:  # the order in which the code makes its calls
             self.out[a].sort(key=lambda b: (links[a, b][2] or [0])[0])
+        self.target, self.members = target, members
+        self.in_file = defaultdict(list)
+        for i, n in enumerate(N):
+            self.in_file[F[n[3]][0]].append(i)
         self.test = [bool(n[6] or F[n[3]][3]) for n in N]
+        self.size = [0] * len(F)  # functions in each file
+        for n in N:
+            self.size[n[3]] += n[2] in FUNCS
         self.side = [bool(SIDE_DIRS & set(p.lower() for p in f[0].split("/")[:-1])) for f in F]
         self._modules(g)
         self._entries()
@@ -176,6 +188,20 @@ class CallGraph:
 
     # --- what the UI asks for
 
+    def overrides(self, i):
+        """The methods of parent classes that this one replaces, nearest first."""
+        own, name, out = self.owner.get(i), self.N[i][1], []
+        seen, todo = {own}, deque(self.bases.get(own, ()))
+        while todo:
+            c = todo.popleft()
+            if c in seen:
+                continue
+            seen.add(c)
+            if name in self.members[c]:
+                out.append(self.members[c][name])
+            todo.extend(self.bases.get(c, ()))
+        return out
+
     def name(self, i):
         n = self.N[i]
         return f"{self.F[n[3]][0].split('/')[-1]} (top level)" if n[2] == "file" else n[0].split("~")[0]
@@ -243,8 +269,8 @@ class CallGraph:
 
     def at(self, path, line):
         """The innermost function at a place in the code."""
-        here = [i for i, n in enumerate(self.N) if self.F[n[3]][0] == path and n[2] in FUNCS and n[4] <= line <= n[5]]
-        here = here or [i for i, n in enumerate(self.N) if self.F[n[3]][0] == path and n[2] in TYPES and n[4] <= line <= n[5]]
+        spans = [i for i in self.in_file.get(path, ()) if self.N[i][4] <= line <= self.N[i][5]]
+        here = [i for i in spans if self.N[i][2] in FUNCS] or [i for i in spans if self.N[i][2] in TYPES]
         if not here:
             raise AtlasError("No function there.")
         return self.node(min(here, key=lambda i: self.N[i][5] - self.N[i][4]))
@@ -266,6 +292,29 @@ class CallGraph:
         links = [self.link(a, b) for a in ids for b in self.out[a] if b in near and a != b]
         links += [self.link(a, b) for b in ids for a in self.inn[b] if a in near and a not in ids and a != b]
         return {"nodes": [self.node(j) for j in [i, *show]], "links": links, "left": len(new) - len(show)}
+
+    def callers(self, i, guess=False):
+        """Functions that call this one, tests last. With `guess`, only those matched by name alone."""
+        rows = [a for a in self.inn[i] if a != i and (self.links[a, i][1] < GUESS) == guess]
+        return sorted(rows, key=lambda a: (self.test[a], self.side[self.N[a][3]], -len(self.inn[a]), a))
+
+    def around(self, i, keep=(), callers=8, callees=12):
+        """A function in the middle, who calls it and what it calls. When neither exists, its neighbours in the code, and a reason."""
+        before = self.callers(i) + self.callers(i, True)
+        first = [a for a in before if not self.test[a]] or before
+        after = [b for b in self.out[i] if b != i]
+        near = [k for k in keep if 0 <= k < len(self.N) and ((k, i) in self.links or (i, k) in self.links)]
+        ids, why = [i, *near, *first[:callers], *after[:callees]], None
+        if len(set(ids)) == 1:
+            own = self.owner.get(i)
+            mates = [m for m in (self.members[own].values() if own is not None else self.in_file[self.F[self.N[i][3]][0]]) if m != i and self.N[m][2] in FUNCS]
+            mates = mates or [m for m in self.in_file[self.F[self.N[i][3]][0]] if m != i and (self.N[m][2] in FUNCS or self.out[m])]
+            home = self.F[self.N[i][3]][0].rpartition("/")[0]
+            if not mates:  # alone in its file: the same folder, then whatever is best connected
+                mates = [m for f, ms in self.in_file.items() if f.rpartition("/")[0] == home for m in ms if m != i and self.N[m][2] in FUNCS] or [e for e in self.order() if e != i]
+            why = f"Nothing here calls {self.name(i)}, and it calls nothing in this codebase." + (" The others shown are its neighbours." if mates else "")
+            ids += mates[:12]
+        return {**self.sub(ids), "focus": i, "why": why}
 
     def trace(self, i, cap=80, depth=6):
         """Everything a function sets in motion, breadth first."""
@@ -304,6 +353,96 @@ class CallGraph:
         if not p:
             return {"nodes": [self.node(a), self.node(b)], "links": [], "path": [], "reversed": False}
         return {"nodes": [self.node(i) for i in p], "links": [self.link(x, y) for x, y in zip(p, p[1:])], "path": p, "reversed": turned}
+
+    # --- the codebase from above
+
+    def _children(self, place):
+        """What is directly inside a folder: (path, its files), largest first. Folders that hold only one folder are skipped through."""
+        by = defaultdict(list)
+        for k, f in enumerate(self.F):
+            if not place or f[0].startswith(place + "/"):
+                rest = f[0][len(place) + 1 if place else 0:]
+                if self.size[k] or self.in_file.get(f[0]):
+                    by[(place + "/" if place else "") + rest.split("/")[0]].append(k)
+        out = []
+        for path, ks in by.items():
+            while len(ks) > 1 or self.F[ks[0]][0] != path:  # src -> src/click
+                deeper = {self.F[k][0][len(path) + 1:].split("/")[0] for k in ks}
+                if len(deeper) > 1:
+                    break
+                path += "/" + deeper.pop()
+            out.append((path, ks))
+        return sorted(out, key=lambda c: (-sum(self.size[k] for k in c[1]), c[0]))
+
+    def members_of(self, place):
+        """Files of a place: a file, a folder, or `folder/*12`, the smaller things in a folder from the 12th on."""
+        if m := re.fullmatch(r"(.*?)/?\*(\d+)", place):
+            return [k for _, ks in self._children(m[1])[int(m[2]):] for k in ks]
+        return [k for k, f in enumerate(self.F) if f[0] == place or f[0].startswith(place + "/") or not place]
+
+    def _split(self, place, room):
+        if m := re.fullmatch(r"(.*?)/?\*(\d+)", place):
+            base, at = m[1], int(m[2])
+        else:
+            base, at = place, 0
+        rows = self._children(base)[at:]
+        if len(rows) > room:
+            rest = [k for _, ks in rows[room - 1:] for k in ks]
+            rows = rows[:room - 1] + [((base + "/" if base else "") + f"*{at + room - 1}", rest)]
+        return rows
+
+    def places(self, place="", room=26):
+        """The parts of a folder (or of everything) with their sizes, and how many calls run between them."""
+        parts = self._split(place, room)
+        while len(parts) < 7:  # a few large folders say little: look inside the largest
+            big = next(((p, ks) for p, ks in sorted(parts, key=lambda c: -sum(self.size[k] for k in c[1] if not self.F[k][3])) if len(ks) > 1 and not p.rsplit("/", 1)[-1].startswith("*") and not all(self.F[k][3] for k in ks)), None)
+            if not big or len(inner := self._split(big[0], max(5, room - len(parts) + 1))) < 2:
+                break
+            parts = [p for p in parts if p[0] != big[0]] + inner
+        parts = [p for p in parts if sum(self.size[k] for k in p[1])] or parts
+        where = {k: i for i, (_, ks) in enumerate(parts) for k in ks}
+        weight = defaultdict(int)
+        tests = {i for i, (_, ks) in enumerate(parts) if all(self.F[k][3] for k in ks)}
+        for (a, b), (_, conf, lines) in self.links.items():
+            if self.test[a] and len(tests) < len(parts):  # tests call everything, which would bury the rest
+                continue
+            x, y = where.get(self.N[a][3]), where.get(self.N[b][3])
+            if x is not None and y is not None and x != y and conf >= GUESS:
+                weight[x, y] += max(1, len(lines))
+        def label(p, ks):
+            last = p.rsplit("/", 1)[-1]
+            return f"{len(self._children(p.rsplit('/', 1)[0] if '/' in p else '')) - int(last[1:])} more" if re.fullmatch(r"\*\d+", last) else p
+        nodes = []
+        for i, (p, ks) in enumerate(parts):
+            alone = len(ks) == 1 and self.F[ks[0]][0] == p
+            nodes.append({"id": -1 - i, "name": label(p, ks), "place": p, "kind": "place", "file": p, "line": 0, "module": p, "functions": sum(self.size[k] for k in ks), "files": len(ks), "alone": alone,
+                          "calls": sum(w for (a, _), w in weight.items() if a == i), "callers": sum(w for (_, b), w in weight.items() if b == i), **({"test": True} if all(self.F[k][3] for k in ks) else {})})
+        # each part's strongest connections; the rest would only be clutter
+        keep = set()
+        for i in range(len(parts)):
+            for side, n in ((0, 2), (1, 1)):
+                keep |= set(sorted((e for e in weight if e[side] == i), key=lambda e: -weight[e])[:n])
+        return {"nodes": nodes, "links": [{"source": -1 - a, "target": -1 - b, "kind": "call", "lines": [], "weight": weight[a, b]} for a, b in sorted(keep, key=lambda e: -weight[e])[:70]]}
+
+    def inside(self, place, room=26, cap=60):
+        """Opens a place: its functions when they fit on the screen, otherwise its parts."""
+        ks = set(self.members_of(place))
+        if not ks:
+            raise AtlasError(f"There is nothing called {place} here.")
+        ids = [i for i, n in enumerate(self.N) if n[3] in ks and (n[2] in FUNCS or (n[2] == "file" and self.out[i]))]
+        one = len(ks) == 1
+        if not one and len(ids) > 45:
+            m = self.places(place, room)
+            if len(m["nodes"]) > 1:
+                return {**m, "map": True, "total": len(ids), "files": len(ks)}
+        show = ids
+        if len(ids) > cap:  # the ones most connected to the rest of the code
+            show = sorted(heapq.nlargest(cap, ids, key=lambda i: (len(self.inn[i]) + len(self.out[i]), -i)))
+        return {**self.sub(show), "map": False, "total": len(ids), "files": len(ks)}
+
+    def tree(self):
+        """Every file with its number of functions, for the file list."""
+        return [{"path": f[0], "functions": self.size[k], "lines": f[2], **({"test": True} if f[3] else {})} for k, f in enumerate(self.F) if self.size[k] or self.in_file.get(f[0])]
 
     def search(self, q, limit=20):
         q = q.strip().lower()
@@ -354,6 +493,14 @@ class CallGraph:
         return d
 
 
+def current(p):
+    try:
+        with p.open("rb") as f:
+            return f.read(16).startswith(b'{"v":%d,' % VERSION)
+    except OSError:
+        return False
+
+
 _loaded, _lock, _building = {}, threading.Lock(), defaultdict(threading.Lock)
 
 
@@ -361,13 +508,13 @@ def load(repo):
     """The graph of a codebase, kept in memory. Codebases indexed by an older version get theirs written now."""
     p = file(repo)
     with _building[repo]:
-        if not p.exists():
+        if not current(p):
             row = run("MATCH (r:Repo {name:$r}) RETURN r.root AS root", r=repo)
             if not row:
                 raise AtlasError(f"{repo!r} is not here.")
             DIR.mkdir(parents=True, exist_ok=True)
             r = subprocess.run([str(INDEXER), "-repo", repo, "-graph", str(p), row[0]["root"]], capture_output=True, text=True, encoding="utf8")
-            if r.returncode:
+            if r.returncode and not p.exists():
                 raise AtlasError("The call graph could not be built: " + (r.stderr.strip().splitlines() or ["unknown error"])[-1])
         stamp = p.stat().st_mtime_ns
         with _lock:

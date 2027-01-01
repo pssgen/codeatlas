@@ -12,6 +12,7 @@ import (
 // Rows are arrays because there can be hundreds of thousands of them; atlas/graph.py reads them.
 
 type graphFile struct {
+	Version  int      `json:"v"`
 	Repo     string   `json:"repo"`
 	Root     string   `json:"root"`
 	Commit   string   `json:"commit"`
@@ -23,6 +24,9 @@ type graphFile struct {
 	External [][]any  `json:"external"` // file, package
 }
 
+// graphVersion changes when the file means something new; atlas/graph.py then rebuilds older ones.
+const graphVersion = 2
+
 var firstPara = regexp.MustCompile(`\n\s*\n`)
 
 // pathOf extracts the path from a file symbol id, "repo:path#".
@@ -31,7 +35,7 @@ func pathOf(id string) string {
 }
 
 func writeGraph(path string, ix *Index) error {
-	g := graphFile{Repo: ix.Repo, Root: ix.Root, Commit: ix.Commit}
+	g := graphFile{Version: graphVersion, Repo: ix.Repo, Root: ix.Root, Commit: ix.Commit}
 	file, node := map[string]int{}, map[string]int{}
 	for _, f := range ix.Files {
 		if f.Lang == "markdown" {
@@ -107,11 +111,7 @@ func writeGraph(path string, ix *Index) error {
 			}
 			k = "t"
 		}
-		lines := e.Lines
-		if len(lines) > 12 {
-			lines = lines[:12]
-		}
-		g.Edges = append(g.Edges, []any{a, b, k, e.Conf, lines})
+		g.Edges = append(g.Edges, []any{a, b, k, e.Conf, e.Lines})
 	}
 	f, err := os.Create(path + ".tmp")
 	if err != nil {

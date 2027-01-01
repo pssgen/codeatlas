@@ -336,6 +336,11 @@ def relevant(steps, hits):
     return [dict(r, doc=" ".join((r["doc"] or "").split())[:160]) for r in sorted(rows, key=lambda r: ids.index(r["id"]))]
 
 
+def look_up(repo, question):
+    """The code for a question, without a model."""
+    return relevant(plan(repo, question), search(repo, question, k=12))
+
+
 GAVE_UP = re.compile(r"\b(not (explicitly |directly |clearly )?(named|shown|mentioned|specified|stated|provided|included|present|found|visible|defined|address(ed)?|answer(ed)?|contain(ed)?|identif\w+)|"
                      r"(do(es)? not|doesn't|don't|cannot|can't|could not|couldn't|unable to) (explicitly |directly |clearly |seem to )?(name|show|mention|specify|state|provide|include|contain|address|answer|identify|find|determine|see|tell)|"
                      r"no (function|code|method|class|mention|information|evidence)\b)", re.I)
@@ -351,6 +356,20 @@ def likely(box, q, hits):
             a, b = h["start"] + max(0, i - 1), h["start"] + min(len(lines) - 1, i + 2)
             best = {"id": h["id"], "name": h["qname"], "path": h["path"], "start": a, "end": b, "share": round(share, 2)}
     return best
+
+
+def read_places(box):
+    """The stretches of code the model was given, longest first."""
+    out = []
+    for path, spans in box.seen.items():
+        last = None
+        for a, b in sorted(set(spans)):
+            if last and a <= last["end"] + 3:
+                last["end"] = max(last["end"], b)
+            else:
+                last = {"path": path, "start": a, "end": b}
+                out.append(last)
+    return sorted(out, key=lambda s: s["start"] - s["end"])[:40]
 
 
 CACHE, _cache_lock = OrderedDict(), threading.Lock()
@@ -430,4 +449,4 @@ def _ask(repo, question, model, emit, history):
         place = likely(box, question, hits) if GAVE_UP.search(text) or not any(c["status"] == "supported" for c in cites) else None
         if place and any(c["status"] == "supported" and c["path"] == place["path"] and c["start"] <= place["end"] and c["end"] >= place["start"] for c in cites):
             place = None
-        return {"answer": text, "likely": place, "citations": cites, "steps": steps, "relevant": found, "check": "words" if small else "model", "added": added}
+        return {"answer": text, "likely": place, "citations": cites, "steps": steps, "relevant": found, "check": "words" if small else "model", "added": added, "read": read_places(box)}

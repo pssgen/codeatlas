@@ -98,6 +98,9 @@ func (e *ex) visitJS(n *Node) bool {
 			return true
 		}
 	case "function_declaration", "generator_function_declaration", "function_signature":
+		if n.Kind() == "function_signature" && e.jsOverload(n) {
+			return true
+		}
 		e.jsFunc("function", e.field(n, "name"), n, n)
 		return true
 	case "class_declaration", "abstract_class_declaration", "class", "interface_declaration":
@@ -121,6 +124,9 @@ func (e *ex) visitJS(n *Node) bool {
 			return true
 		}
 	case "method_definition", "method_signature", "abstract_method_signature":
+		if n.Kind() == "method_signature" && e.jsOverload(n) {
+			return true
+		}
 		if e.scope.isType() {
 			s := e.jsFunc("method", e.field(n, "name"), n, n)
 			s.Exported = !strings.HasPrefix(s.Signature, "private")
@@ -483,4 +489,20 @@ func (e *ex) jsClass(name string, n, c *Node) *Symbol {
 	}
 	e.within(s, func() { e.children(body) })
 	return s
+}
+
+// jsOverload reports whether a signature is one of several for a function or method that follows it.
+func (e *ex) jsOverload(n *Node) bool {
+	name, at := e.field(n, "name"), n
+	if p := n.Parent(); p != nil && p.Kind() == "export_statement" {
+		at = p
+	}
+	s := at.NextNamedSibling()
+	for s != nil && s.Kind() == "comment" {
+		s = s.NextNamedSibling()
+	}
+	if s != nil && s.Kind() == "export_statement" {
+		s = s.ChildByFieldName("declaration")
+	}
+	return s != nil && (s.Kind() == n.Kind() || s.Kind() == "function_declaration" || s.Kind() == "generator_function_declaration" || s.Kind() == "method_definition") && e.field(s, "name") == name
 }

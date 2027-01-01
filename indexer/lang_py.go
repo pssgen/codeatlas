@@ -1,6 +1,9 @@
 package main
 
-import "strings"
+import (
+	"regexp"
+	"strings"
+)
 
 func (e *ex) docstring(block *Node) string {
 	for _, c := range kids(block) {
@@ -46,7 +49,9 @@ func (e *ex) visitPy(n *Node) bool {
 		}
 		return true
 	case "decorated_definition":
-		e.pyDef(f("definition"), n)
+		if !e.pyOverload(n) {
+			e.pyDef(f("definition"), n)
+		}
 		return true
 	case "class_definition", "function_definition":
 		e.pyDef(n, n)
@@ -138,6 +143,33 @@ func (e *ex) visitPy(n *Node) bool {
 	}
 	return false
 }
+
+// pyOverload reports whether n only declares one signature of a function that is defined further down. Such declarations
+// are folded into the definition: they hold no code, and a graph that shows both shows one function twice.
+func (e *ex) pyOverload(n *Node) bool {
+	marked := false
+	for _, c := range kids(n) {
+		if c.Kind() == "decorator" && overloadRe.MatchString(e.text(c)) {
+			marked = true
+		}
+	}
+	if !marked {
+		return false
+	}
+	name := e.field(n.ChildByFieldName("definition"), "name")
+	for s := n.NextNamedSibling(); s != nil; s = s.NextNamedSibling() {
+		d := s
+		if s.Kind() == "decorated_definition" {
+			d = s.ChildByFieldName("definition")
+		}
+		if d != nil && d.Kind() == "function_definition" && e.field(d, "name") == name {
+			return true // another signature or the definition itself
+		}
+	}
+	return false
+}
+
+var overloadRe = regexp.MustCompile(`^@\s*([\w.]+\.)?overload\b`)
 
 func (e *ex) pyTargets(n *Node) {
 	if n == nil {

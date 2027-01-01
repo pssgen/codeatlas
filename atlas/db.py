@@ -50,7 +50,7 @@ def require_repo(name=None):
     for r in found:
         if r["name"] == name:
             if r["status"] != "ready":
-                raise AtlasError(f"{name!r} is only partly indexed (status: {r['status']}). Run `atlas index` again.")
+                raise AtlasError(f"{name!r} is only partly indexed (status: {r['status']}). Run `codeatlas index` again.")
             return r
     have = ", ".join(r["name"] for r in found) or "none"
     raise AtlasError(f"Repository {name!r} is not indexed (indexed: {have})." if name else

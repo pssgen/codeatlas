@@ -98,7 +98,20 @@ next:
 		}
 		keep = append(keep, p)
 	}
-	return keep, nil
+	// A stub file only repeats the signatures of the module next to it.
+	have := map[string]bool{}
+	for _, p := range keep {
+		have[p] = true
+	}
+	real := keep[:0]
+	for _, p := range keep {
+		if (strings.HasSuffix(p, ".pyi") && have[p[:len(p)-1]]) || (strings.HasSuffix(p, ".d.ts") && have[p[:len(p)-5]+".js"]) {
+			skipped["stub of a module here"]++
+			continue
+		}
+		real = append(real, p)
+	}
+	return real, nil
 }
 
 func minified(src []byte) bool {

@@ -7,6 +7,7 @@ import pytest
 
 from atlas import graph
 from atlas.db import AtlasError
+from atlas.query import Query, ideas, suggest
 
 
 @pytest.fixture(scope="module")
@@ -121,3 +122,69 @@ APP = option()
     shown = {n["name"] for n in g.start()["nodes"]}
     assert {"Command.main", "Command.parse", "Command.show"} <= shown and "run_for_tests" not in shown
     assert one(g, "option") in g.out[one(g, "lib.py (top level)")]  # a call made by a top-level assignment
+
+
+def names(r):
+    return [x["name"] for x in r["refs"]]
+
+
+@pytest.mark.parametrize("q, kind, found", [
+    ("what calls fact?", "callers", ["Repo.insert"]), ("who calls Service.order", "callers", ["main", "test_order"]), ("callers of `price`", "callers", ["Service.order"]),
+    ("how many functions call fact", "callers", ["Repo.insert"]), ("what does order call", "callees", ["price", "Base.save", "Repo.insert"]), ("Service.order", "function", []),
+    ("path from Service.order to fact", "path", ["Service.order", "Repo.insert", "fact"]), ("does order call Repo.insert", "path", ["Service.order", "Repo.insert"]),
+    ("show everything in app/util.py", "place", ["price"]), ("how many functions are in util.py", "place", ["price"]), ("tests for order", "tests", ["test_order"]),
+])
+def test_structural_questions_need_no_model(g, q, kind, found):
+    r = Query(g).answer(q)
+    assert r["kind"] == kind and names(r) == found
+    assert len(r["part"]["nodes"]) > 1 or kind == "place"  # never a lone dot
+
+
+def test_counts_follow_ups_and_impact(g):
+    assert Query(g).answer("how many functions call fact")["figure"] == 1 and "calls itself" in Query(g).answer("what calls fact")["text"]
+    assert Query(g, one(g, "price")).answer("what calls it")["title"] == "What calls price" and Query(g).answer("what calls it")["type"] == "none"
+    r = Query(g).answer("what happens if I change fact")
+    assert {"Repo.insert", "Service.order"} <= set(names(r)) and r["refs"][0]["name"] == "Repo.insert"
+    line = Query(g).answer("what calls price")["refs"][0]["code"][0]
+    assert line[0] == 13 and "compute_price(items)" in line[1]
+    assert Query(g).answer("how many files are there?")["figure"] == sum(1 for s in g.size if s or True)
+
+
+def test_overloads_are_one_function(g):
+    assert len(Query(g).functions("pick")) == 2  # one in Python, one in TypeScript
+    d = g.detail(next(i for i in Query(g).functions("pick") if "over.py" in g.node(i)["file"]))
+    assert d["line"] == 8 and "return items[0]" in d["code"]
+
+
+def test_what_is_not_found_or_not_structural(g):
+    r = Query(g).answer("what calls prise")
+    assert r["type"] == "none" and "price" in r["near"] and Query(g).answer("nope_nope")["type"] == "none"
+    for q in ("How does ordering work?", "why is price slow", "explain the service", "what does this project do?"):
+        assert Query(g).answer(q) is None, q
+
+
+def test_places_cover_everything_and_open_down_to_functions(g):
+    m = g.places()
+    assert sum(n["functions"] for n in m["nodes"]) == sum(g.size) and len({n["id"] for n in m["nodes"]}) == len(m["nodes"])
+    few = g.places("", 6)["nodes"]
+    assert len(few) <= 8 and sum(n["functions"] for n in few) == sum(g.size)
+    rest = next((n for n in few if "*" in n["place"]), None)
+    assert rest is None or g.inside(rest["place"])["total"] >= rest["functions"]
+    v = g.inside("app/service.py")
+    assert not v["map"] and {"Service.order", "Repo.insert", "fact"} <= {n["name"] for n in v["nodes"]}
+    with pytest.raises(AtlasError):
+        g.inside("nowhere")
+
+
+def test_around_never_shows_a_lone_dot(g):
+    a = g.around(one(g, "Service.order"))
+    assert {"main", "price", "Base.save"} <= {n["name"] for n in a["nodes"]} and a["why"] is None
+    lonely = next(i for i in range(len(g.N)) if g.N[i][2] in graph.FUNCS and not g.inn[i] and not g.out[i])
+    a = g.around(lonely)
+    assert len(a["nodes"]) > 1 and "Nothing here calls" in a["why"]
+
+
+def test_suggestions(g):
+    s = suggest(g, "what calls pri")
+    assert s[0]["q"] == "what calls price" and suggest(g, "service.p")[0]["kind"] == "file" and suggest(g, "") == []
+    assert ideas(g) and all(Query(g).answer(q) for q in ideas(g) if not q.startswith("How"))

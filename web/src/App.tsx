@@ -3,7 +3,6 @@ import { Database, EllipsisVertical, FolderCode, Plus, RefreshCw, Settings as Co
 import { Link, Navigate, Route, Routes, useLocation, useNavigate, useParams } from "react-router-dom"
 import { toast } from "sonner"
 
-import { Inspector } from "@/components/inspector"
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog"
 import { Button } from "@/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
@@ -11,15 +10,11 @@ import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTi
 import { Sidebar, SidebarContent, SidebarFooter, SidebarGroup, SidebarGroupContent, SidebarGroupLabel, SidebarHeader, SidebarInset, SidebarMenu, SidebarMenuAction, SidebarMenuButton, SidebarMenuItem, SidebarProvider, SidebarTrigger, useSidebar } from "@/components/ui/sidebar"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Spinner } from "@/components/ui/spinner"
-import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { type Codebase, type Job, del, post } from "@/lib/api"
 import { StoreProvider, useStore } from "@/lib/state"
 import AddPage from "@/pages/add"
 
-const AskPage = lazy(() => import("@/pages/ask"))
-const CodePage = lazy(() => import("@/pages/code"))
 const GraphPage = lazy(() => import("@/pages/graph"))
-const MapPage = lazy(() => import("@/pages/map"))
 const SettingsPage = lazy(() => import("@/pages/settings"))
 
 export default function App() {
@@ -72,14 +67,14 @@ const Bar = ({ title, children }: { title: string; children?: React.ReactNode })
 )
 const Page = ({ title, children }: { title: string; children: React.ReactNode }) => <><Bar title={title} /><main className="flex-1 overflow-y-auto px-4"><Suspense fallback={null}>{children}</Suspense></main></>
 
-const TABS = { graph: "Graph", ask: "Ask", code: "Search", parts: "Parts" }
-
 function CodebasePage() {
-  const { name = "", tab = "graph" } = useParams()
+  const { name = "", tab } = useParams()
   const { codebases, jobs, reload } = useStore()
   const go = useNavigate()
+  const { search } = useLocation()
   const c = codebases!.find((c) => c.name === name)
-  if (!c || !(tab in TABS)) return <Navigate to="/" replace />
+  if (!c) return <Navigate to="/" replace />
+  if (tab) return <Navigate to={`/c/${encodeURIComponent(name)}${search}`} replace />
   const preparing = c.status === "preparing"
   const job = jobs.find((j) => j.repo === name && (preparing || j.search !== null))
   if (c.status !== "ready" && !preparing)
@@ -96,17 +91,10 @@ function CodebasePage() {
       </>
     )
   return (
-    <Inspector key={name} repo={name}>
-      <Bar title={name}>
-        <Tabs value={preparing ? "graph" : tab} onValueChange={(t) => go(`/c/${encodeURIComponent(name)}/${t}`)} className="ml-auto">
-          <TabsList>{Object.entries(TABS).map(([k, v]) => <TabsTrigger key={k} value={k} disabled={preparing && k !== "graph"}>{v}</TabsTrigger>)}</TabsList>
-        </Tabs>
-      </Bar>
-      {job && <p role="status" className="border-b px-4 py-1.5 text-xs text-muted-foreground">{preparing ? `Preparing questions and search: ${job.pct ?? 0}%. The graph is ready.` : `Improving search in the background: ${job.search}%. Everything already works.`}</p>}
-      <Suspense fallback={<div className="flex-1 p-4"><Skeleton className="h-full min-h-64" /></div>}>
-        {tab === "graph" || preparing ? <GraphPage key={name} repo={name} /> : tab === "ask" ? <AskPage repo={name} /> : tab === "parts" ? <MapPage repo={name} /> : <CodePage repo={name} />}
-      </Suspense>
-    </Inspector>
+    <>
+      {job && <p role="status" className="border-b px-4 py-1.5 text-xs text-muted-foreground">{preparing ? `Preparing written answers: ${job.pct ?? 0}%. The graph is ready.` : `Improving search in the background: ${job.search}%. Everything already works.`}</p>}
+      <Suspense fallback={<div className="flex-1 p-4"><Skeleton className="h-full min-h-64" /></div>}><GraphPage key={name} repo={name} /></Suspense>
+    </>
   )
 }
 

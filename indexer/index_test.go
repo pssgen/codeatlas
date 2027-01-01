@@ -62,6 +62,9 @@ func TestSymbols(t *testing.T) {
 			t.Errorf("duplicate id %s", s.ID)
 		}
 		seen[s.ID] = true
+		if strings.Contains(s.ID, "~") {
+			t.Errorf("an overload signature was kept: %s", s.ID)
+		}
 		if s.Start < 1 || s.End < s.Start || s.End > s.file.Lines {
 			t.Errorf("%s has bad range %d-%d", s.ID, s.Start, s.End)
 		}

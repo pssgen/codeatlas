@@ -322,41 +322,6 @@ def store(repo, arch, extra):
     run("MATCH (r:Repo {name:$r}) SET r.arch=$a", r=repo, a=json.dumps(arch))
 
 
-def inside(repo, name):
-    """The map of one component: its own files, grouped and linked the same way as the whole codebase."""
-    files = run("MATCH (f:File {repo:$r, component:$c}) OPTIONAL MATCH (f)-[:CONTAINS]->(s:Symbol) WHERE s.kind IN $kinds AND NOT (:Symbol)-[:HAS_MEMBER]->(s) "
-                "WITH f, s ORDER BY s.rank DESC RETURN f.path AS path, f.lines AS lines, f.lang AS lang, "
-                "[x IN collect(s)[..12] | {id:x.id, name:x.qname, kind:x.kind, start:x.start}] AS symbols",
-                r=repo, c=name, kinds=["class", "struct", "interface", "trait", "function", "enum", "type", "record", "method"])
-    if not files:
-        return None
-    rows = run("MATCH (a:File {repo:$r, component:$c})-[e:IMPORTS]->(b:File {component:$c}) RETURN a.path AS a, b.path AS b, 'imports' AS how, a.path AS f, b.path AS t, 1.0 AS w, e.lines[0] AS l "
-               "UNION ALL MATCH (a:File {repo:$r, component:$c})-[:CONTAINS]->(x:Symbol)-[e:CALLS|EXTENDS|IMPLEMENTS]->(y:Symbol)<-[:CONTAINS]-(b:File {component:$c}) WHERE a <> b AND e.conf >= 0.9 "
-               "RETURN a.path AS a, b.path AS b, toLower(type(e)) AS how, x.qname AS f, y.qname AS t, 1.0 + e.count AS w, e.lines[0] AS l", r=repo, c=name)
-    g = nx.DiGraph()
-    g.add_nodes_from(f["path"] for f in files)
-    for e in rows:
-        old = g.get_edge_data(e["a"], e["b"], {"weight": 0})["weight"]
-        g.add_edge(e["a"], e["b"], weight=old + min(e["w"], 10))
-    comp = components(files, g)
-    cg, seen = nx.DiGraph(), defaultdict(list)
-    cg.add_nodes_from(set(comp.values()))
-    for e in rows:
-        a, b = comp[e["a"]], comp[e["b"]]
-        if a != b:
-            cg.add_edge(a, b, weight=cg.get_edge_data(a, b, {"weight": 0})["weight"] + min(e["w"], 10))
-            seen[a, b].append((e["w"], {"from": e["f"], "to": e["t"], "how": e["how"], "at": f"{e['a']}:{e['l'] or 1}"}))
-    lay, back = layers(cg)
-    by = defaultdict(list)
-    for f in files:
-        by[comp[f["path"]]].append(f)
-    return {"components": [{"name": c, "files": len(fs), "lines": sum(f["lines"] for f in fs), "layer": lay[c], "used_by": cg.in_degree(c), "depends_on": cg.out_degree(c), "doc": "", "top": [],
-                            "contents": [{"path": f["path"], "lines": f["lines"], "symbols": [s for s in f["symbols"] if s["id"]]} for f in sorted(fs, key=lambda f: -f["lines"])]}
-                           for c, fs in sorted(by.items())],
-            "links": [{"from": a, "to": b, "weight": round(d["weight"], 1), "back": (a, b) in back, "evidence": [x for _, x in sorted(seen[a, b], key=lambda x: -x[0])[:4]]}
-                      for a, b, d in cg.edges(data=True)]}
-
-
 def load(repo):
     from . import graph
     if a := graph.saved_arch(repo):  # available before the database is filled

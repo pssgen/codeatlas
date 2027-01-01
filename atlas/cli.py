@@ -1,4 +1,4 @@
-"""atlas: understand an unfamiliar codebase."""
+"""codeatlas: understand an unfamiliar codebase."""
 import argparse
 import json
 import re
@@ -14,7 +14,7 @@ from .tools import Toolbox
 def main(argv=None):
     for s in (sys.stdout, sys.stderr):
         s.reconfigure(encoding="utf8", errors="replace")
-    p = argparse.ArgumentParser(prog="atlas", description=__doc__)
+    p = argparse.ArgumentParser(prog="codeatlas", description=__doc__)
     sub = p.add_subparsers(dest="cmd", required=True)
 
     def cmd(name, help, repo=True):
@@ -102,7 +102,7 @@ def dispatch(a):
             time.sleep(0.3)
         if job.state != "done":
             raise AtlasError(job.error or "cancelled")
-        print(f"{job.repo}: {job.result['files']} files, {job.result['symbols']} symbols\nnext: atlas map -r {job.repo}")
+        print(f"{job.repo}: {job.result['files']} files, {job.result['symbols']} symbols\nnext: codeatlas map -r {job.repo}")
     elif a.cmd == "repos":
         for r in repos():
             print(f"{r['name']:24} {r['files'] or 0:6} files {r['symbols'] or 0:7} symbols  {r['status']:9} {r['root']}")
@@ -118,7 +118,7 @@ def dispatch(a):
         elif a.cmd == "ask":
             m = settings.active()
             if not m:
-                raise AtlasError("No model is set up. Choose one under Settings in the app (atlas serve).")
+                raise AtlasError("No model is set up. Choose one under Settings in the app (codeatlas serve).")
             r = agent.ask(repo, a.question, models.backend(m), lambda e: log(f"{e['name']} {json.dumps(e['args'], ensure_ascii=False)}") if e["type"] == "tool" else None)
             print(r["answer"])
             bad = [c for c in r["citations"] if c["status"] != "supported"]

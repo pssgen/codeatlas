@@ -3,10 +3,21 @@
 Add a codebase you have never seen. CodeAtlas maps how it fits together, traces what depends on what, and answers questions with links to the lines of code behind each answer.
 
 - **Add code** by Git URL, ZIP or folder upload, or a local folder.
-- **Graph**: functions and methods, and what calls what, in 3D or 2D. It opens at the code's starting points. Click a function to read its source beside the graph, click a call in the source to follow it, trace everything a function sets in motion, or find the path between two functions.
-- **Ask**: the relevant code appears in a second or two, then the written answer with clickable references.
-- **Search**: find functions and classes by name or by what they do.
-- **Parts**: how folders depend on each other.
+- **Overview**: the whole codebase as a map of its parts, with their sizes and the calls between them. Click a part, or zoom into it, to see its functions. In 3D or 2D.
+- **One bar for everything**: type a name, a question or a command, and the answer lights up on the graph, with the code beside it. Each step has its own address, so Back works and links can be shared.
+
+| Type | You get |
+|---|---|
+| `make_context` | the function, its callers on the left and its calls on the right |
+| `what calls echo`, `what does prompt call` | the exact list, with the line of each call |
+| `how many functions call echo` | the count |
+| `path from main to echo` | the shortest chain of calls |
+| `impact of make_context` | everything a change can reach |
+| `trace main`, `tests for style`, `unused functions`, `most used functions` | as it says |
+| `show everything in termui.py` | the functions of a file or folder |
+| `How are errors shown to the user?` | the matching code at once, then a written answer with references |
+
+All but the last are read from the graph, in well under a second and without an AI model. Press `?` for the keyboard shortcuts.
 
 Supports Go, Python, JavaScript, TypeScript, Java and Rust. Code is read, never run.
 
@@ -17,16 +28,16 @@ Needs Docker, Go 1.27+, Python 3.12+, [uv](https://docs.astral.sh/uv/) and Git. 
 ```bash
 uv venv --python 3.12 && uv pip install -e ".[dev]"
 bash build.sh            # the indexer; the first build takes a few minutes
-.venv/bin/atlas serve    # .venv/Scripts/atlas on Windows
+.venv/bin/codeatlas serve    # .venv/Scripts/codeatlas on Windows
 ```
 
 The built web interface is included. With Node 22+ installed, `build.sh` rebuilds it from `web/`.
 
-`atlas serve` starts the database (Neo4j in Docker, ports 7475 and 7688) and opens http://127.0.0.1:8200.
+`codeatlas serve` starts the database (Neo4j in Docker, ports 7475 and 7688) and opens http://127.0.0.1:8200.
 
 ## Choosing a model
 
-The graph and search need no model. To ask questions, open **Settings**, choose a provider, paste a key, pick a model and test it.
+Names, callers, paths and counts need no model. For written answers, open **Settings**, choose a provider, paste a key, pick a model and test it.
 
 | | |
 |---|---|
@@ -43,14 +54,14 @@ For scripts: `ATLAS_PROVIDER`, `ATLAS_MODEL`, `ATLAS_API_KEY`, `ATLAS_BASE_URL`.
 ## Command line
 
 ```
-atlas index https://github.com/pallets/flask
-atlas map -r flask
-atlas trace Flask.wsgi_app -r flask --depth 2
-atlas impact AppContext.push -r flask
-atlas ask "What happens when a view raises an exception?" -r flask
+codeatlas index https://github.com/pallets/flask
+codeatlas map -r flask
+codeatlas trace Flask.wsgi_app -r flask --depth 2
+codeatlas impact AppContext.push -r flask
+codeatlas ask "What happens when a view raises an exception?" -r flask
 ```
 
-`atlas trace` lists calls in execution order:
+`codeatlas trace` lists calls in execution order:
 
 ```
 callees of Flask.wsgi_app [src/flask/app.py:1627-1677]
@@ -78,9 +89,10 @@ flowchart LR
 - **Indexer** (`indexer/`, Go) resolves each call through scopes, imports, re-exports, inheritance and locally inferred types, not by matching names. The few calls matched by name only are marked as possible matches.
 - **Call graph** (`atlas/graph.py`) is read straight from the indexer's output, so it is on screen before the database is filled. Starting points are main functions, scripts, commands, routes, tool handlers, callbacks and public functions. For a library, those its tests and examples use most come first.
 - **Architecture** (`atlas/arch.py`) groups files into parts, orders them into layers and ranks symbols by how much of the code relies on them.
+- **Questions about structure** (`atlas/query.py`) are recognised by their wording and answered from the graph. Everything else goes to the agent.
 - **Retrieval** (`atlas/retrieve.py`) works on whole functions and classes, not text chunks.
 - **Agent** (`atlas/agent.py`) starts from lookups chosen for the question. Hosted models can then use nine read-only tools; local models get one short, focused prompt.
-- **Web interface** (`web/`) is React with [shadcn/ui](https://ui.shadcn.com), [3d-force-graph](https://github.com/vasturiano/3d-force-graph) and React Flow. Without WebGL the graph is 2D.
+- **Web interface** (`web/`) is React with [shadcn/ui](https://ui.shadcn.com) and [3d-force-graph](https://github.com/vasturiano/3d-force-graph). Without WebGL the graph is 2D.
 
 ### What the reference check means
 
@@ -121,7 +133,7 @@ Measured on a laptop without a working graphics card, from pasting the URL to th
 | ky | 1,427 | 3 s | under 10 s |
 | awslabs/mcp | 36,828 | 40 s, of which about 25 s is the download | 78 s |
 
-The graph opens on up to seven starting points and their main calls, read from left to right. Turning it in 3D runs at 38 to 45 frames per second. At most 220 are shown at once in 3D and 450 in 2D; older ones are hidden when you go further. `node tests/graph.mjs <out-dir> <git-url>` repeats the measurement.
+Turning the graph in 3D runs at 41 frames per second or more. At most 220 functions are shown at once in 3D and 450 in 2D. After a question, the matching code is on the graph within about a second; the written answer follows at the speed of the model. `node tests/graph.mjs <out-dir> <git-url>` repeats the measurement.
 
 Search by meaning is prepared afterwards at the lowest priority, for the 3,000 most used symbols.
 
@@ -146,9 +158,9 @@ The server listens on this computer only, has no login, and rejects requests fro
 
 ```bash
 bash test.sh           # Go and Python; needs Neo4j
-node tests/ui.mjs      # the real app in headless Chrome; needs `atlas serve`
-node tests/look.mjs shots flask       # the opening view: every name readable, nothing cut, 3D and 2D, desktop and phone
-node tests/graph.mjs shots https://github.com/theskumar/python-dotenv tests/calls/python-dotenv.json
+node tests/ui.mjs      # the real app in headless Chrome; needs `codeatlas serve`
+node tests/look.mjs shots flask       # first views: names readable, nothing cut, 3D and 2D, desktop and phone
+node tests/graph.mjs shots https://github.com/theskumar/python-dotenv tests/calls/python-dotenv.json   # a first-time user
 ```
 
 ## License

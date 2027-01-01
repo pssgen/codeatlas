@@ -71,9 +71,10 @@ def test_upload_then_explore_then_remove(api):
     assert api.post(f"/api/codebases/{name}/graph/expand", json={"id": main, "have": [main]}).json()["nodes"][1]["name"] == "helper"
     assert api.get(f"/api/codebases/{name}/graph/node/9999").status_code == 400 and api.get("/api/codebases/..%5Cx/graph").status_code in (400, 404)
     assert [c["kind"] for c in api.get("/api/codebases").json()["codebases"] if c["name"] == name] == ["upload"]
-    assert api.get(f"/api/codebases/{name}/architecture").json()["repo"] == name
-    s = api.get(f"/api/codebases/{name}/symbol", params={"id": "helper"}).json()
-    assert s["code"].startswith("def helper") and s["in"][0]["name"] == "main"
+    q = lambda text: api.post(f"/api/codebases/{name}/graph/query", json={"q": text}).json()
+    assert [r["name"] for r in q("what calls helper")["refs"]] == ["main"] and q("why is it slow?") == {"type": "ask"}
+    assert api.get(f"/api/codebases/{name}/graph/place").json()["files"] == 1 and api.get(f"/api/codebases/{name}/graph/tree").json()[0]["path"] == "main.py"
+    assert api.get(f"/api/codebases/{name}/graph/place", params={"path": "nope"}).status_code == 400
     assert api.get(f"/api/codebases/{name}/lines", params={"path": "../x", "start": 1, "end": 2}).status_code == 404
     assert api.delete(f"/api/codebases/{name}").status_code == 200
     assert not root.exists() and api.delete(f"/api/codebases/{name}").status_code == 404
@@ -88,7 +89,7 @@ def test_local_folder_is_read_in_place_and_never_deleted(api, tmp_path):
     assert again.status_code == 409 and again.json()["repo"] == "atlas-test-folder"
     (src / "b.py").write_text("def b(): pass\n")
     assert finish(api, api.post("/api/codebases/atlas-test-folder/refresh"))["state"] == "done"
-    assert api.get("/api/codebases/atlas-test-folder/symbol", params={"id": "b"}).status_code == 200
+    assert api.get("/api/codebases/atlas-test-folder/graph/search", params={"q": "b"}).json()[0]["name"] == "b"
     api.delete("/api/codebases/atlas-test-folder")
     assert (src / "a.py").exists()
 
@@ -181,8 +182,9 @@ def test_a_saved_key_is_not_sent_to_a_different_server(api):
 
 def test_asking_without_a_model_says_so(api):
     finish(api, api.post("/api/codebases/upload", params={"filename": "atlas-test-ask.zip"}, content=make_zip(GOOD)))
-    r = api.post("/api/codebases/atlas-test-ask/ask", json={"question": "What is this?"})
-    assert r.status_code == 409 and r.json()["code"] == "no_model"
+    r = api.post("/api/codebases/atlas-test-ask/ask", json={"question": "What does `helper` do?"})
+    found, end = [json.loads(l) for l in r.text.splitlines()]  # the matching code is still shown
+    assert found["type"] == "relevant" and found["lit"] and end["code"] == "no_model"
 
 
 def test_ask_streams_progress_and_hides_internal_errors(api, monkeypatch):

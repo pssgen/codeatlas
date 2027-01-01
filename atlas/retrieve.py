@@ -9,7 +9,7 @@ from functools import lru_cache
 
 import numpy as np
 
-from .db import ROOT, run, split_ident
+from .db import HOME, ROOT, run, split_ident
 
 EMBED_MODEL = os.environ.get("ATLAS_EMBED_MODEL", "BAAI/bge-small-en-v1.5")
 # Includes every stop word of the index analyser: a query made only of those would match everything.
@@ -173,6 +173,32 @@ def passages(lines, q, budget):
     return keep, found / (sum(weight) or 1), best
 
 
+def _saved(repo, stamp):
+    """The vectors as last read from the database, which takes many seconds for a large codebase."""
+    try:
+        with np.load(vector_file(repo), allow_pickle=False) as z:
+            if z["stamp"].tolist() == [EMBED_MODEL, str(stamp["t"]), str(stamp["n"])]:
+                return z["ids"].tolist(), z["m"]
+    except (OSError, ValueError, KeyError):
+        pass
+    return None, None
+
+
+def _save(repo, stamp, ids, m):
+    p = vector_file(repo)
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".tmp.npz")
+        np.savez(tmp, stamp=np.array([EMBED_MODEL, str(stamp["t"]), str(stamp["n"])]), ids=np.array(ids), m=m)
+        os.replace(tmp, p)
+    except OSError:
+        pass  # only slower next time
+
+
+def vector_file(repo):
+    return HOME / "graphs" / f"{repo}.vectors.npz"
+
+
 def _vectors(repo):
     """This codebase's vectors, kept in memory: an exact scan takes about a millisecond. Vectors of another embedding model are ignored."""
     stamp = run("MATCH (r:Repo {name:$r}) OPTIONAL MATCH (s:Symbol {repo:$r, embed_model:$m}) WHERE s.embedding IS NOT NULL RETURN r.indexed_at AS t, count(s) AS n", r=repo, m=EMBED_MODEL)[0]
@@ -181,11 +207,14 @@ def _vectors(repo):
         # while embedding is still running, reload only when it has grown noticeably
         if old and old[0][0] == stamp["t"] and old[0][1] <= stamp["n"] <= old[0][1] * 1.2:
             return old
-        rows = run("MATCH (s:Symbol {repo:$r, embed_model:$m}) WHERE s.embedding IS NOT NULL RETURN s.id AS id, s.embedding AS v", r=repo, m=EMBED_MODEL) if stamp["n"] else []
-        m = np.array([r["v"] for r in rows], dtype=np.float32) if rows else np.zeros((0, 1), np.float32)
-        if len(m):
-            m /= np.linalg.norm(m, axis=1, keepdims=True) + 1e-9
-        _matrix[repo] = ((stamp["t"], stamp["n"]), [r["id"] for r in rows], m)
+        ids, m = _saved(repo, stamp)
+        if m is None:
+            rows = run("MATCH (s:Symbol {repo:$r, embed_model:$m}) WHERE s.embedding IS NOT NULL RETURN s.id AS id, s.embedding AS v", r=repo, m=EMBED_MODEL) if stamp["n"] else []
+            ids, m = [r["id"] for r in rows], np.array([r["v"] for r in rows], dtype=np.float32) if rows else np.zeros((0, 1), np.float32)
+            if len(m):
+                m /= np.linalg.norm(m, axis=1, keepdims=True) + 1e-9
+                _save(repo, stamp, ids, m)
+        _matrix[repo] = ((stamp["t"], stamp["n"]), ids, m)
         while len(_matrix) > 4:
             _matrix.pop(next(iter(_matrix)))
         return _matrix[repo]

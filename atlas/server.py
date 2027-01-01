@@ -17,8 +17,8 @@ from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import agent, arch, graph, jobs, models, pipeline, retrieve, settings, sources
-from .db import AtlasError, repos, require_repo, run
+from . import agent, graph, jobs, models, pipeline, query, retrieve, settings, sources
+from .db import AtlasError, repos, require_repo
 from .tools import Toolbox
 
 STATIC = Path(__file__).parent / "static"
@@ -236,6 +236,56 @@ def graph_search(repo: str, q: str):
     return graph.load(repo).search(q[:200])
 
 
+@app.get("/api/codebases/{repo}/graph/suggest")
+def graph_suggest(repo: str, q: str = ""):
+    g = graph.load(repo)
+    return query.suggest(g, q[:200]) if q.strip() else query.ideas(g)
+
+
+class Query(BaseModel):
+    q: str = Field(min_length=1, max_length=4000)
+    focus: int | None = None  # the function that is selected, for "what calls it"
+
+
+@app.post("/api/codebases/{repo}/graph/query")
+def graph_query(repo: str, body: Query):
+    """Structural questions are answered here, without a model. Anything else comes back as {"type": "ask"}."""
+    return query.Query(graph.load(repo), body.focus).answer(body.q) or {"type": "ask"}
+
+
+@app.get("/api/codebases/{repo}/graph/tree")
+def graph_tree(repo: str):
+    return graph.load(repo).tree()
+
+
+_warmed = set()
+
+
+def warm_search(repo):
+    """Reads the search index of a codebase into memory when it is opened, so that the first question finds its code quickly."""
+    if repo not in _warmed:
+        _warmed.add(repo)
+        def work():
+            try:
+                agent.look_up(repo, "where does it start")
+            except Exception:  # not stored yet; asking reports real problems
+                _warmed.discard(repo)
+        threading.Thread(target=work, daemon=True).start()
+
+
+@app.get("/api/codebases/{repo}/graph/place")
+def graph_place(repo: str, path: str = "", room: int = 26):
+    warm_search(repo)
+    g, room = graph.load(repo), min(max(room, 6), 60)
+    return g.inside(path, room) if path else {**g.places("", room), "map": True, "total": sum(g.size), "files": sum(bool(s) for s in g.size)}
+
+
+@app.get("/api/codebases/{repo}/graph/around")
+def graph_around(repo: str, id: int, keep: int = -1):
+    g = graph.load(repo)
+    return g.around(g.check(id), (keep,))
+
+
 @app.get("/api/codebases/{repo}/graph/at")
 def graph_at(repo: str, path: str, line: int):
     return graph.load(repo).at(path, line)
@@ -271,55 +321,6 @@ def graph_path(repo: str, a: int, b: int):
     return g.path(g.check(a), g.check(b))
 
 
-@app.get("/api/codebases/{repo}/architecture")
-def architecture(repo: str):
-    graph.file(repo)
-    return arch.load(repo)
-
-
-@app.get("/api/codebases/{repo}/inside")
-def inside(repo: str, name: str):
-    require_repo(repo)
-    m = arch.inside(repo, name)
-    if not m:
-        raise HTTPException(404, "No such component.")
-    return m
-
-
-@app.get("/api/codebases/{repo}/component")
-def component(repo: str, name: str):
-    fs = run("MATCH (f:File {repo:$r, component:$c}) OPTIONAL MATCH (f)-[:CONTAINS]->(s:Symbol) WHERE s.kind IN ['class','struct','interface','trait','function','enum','type','record','method'] "
-             "AND NOT (:Symbol)-[:HAS_MEMBER]->(s) WITH f, s ORDER BY s.rank DESC RETURN f.path AS path, f.lines AS lines, "
-             "[x IN collect(s)[..12] | {id:x.id, name:x.qname, kind:x.kind, start:x.start}] AS symbols ORDER BY lines DESC", r=repo, c=name)
-    if not fs:
-        raise HTTPException(404, "No such component.")
-    return fs
-
-
-@app.get("/api/codebases/{repo}/search")
-def search(repo: str, q: str, k: int = 20):
-    require_repo(repo)
-    return retrieve.search(repo, q[:500], k=min(max(k, 1), 50))
-
-
-@app.get("/api/codebases/{repo}/symbol")
-def symbol(repo: str, id: str):
-    found = retrieve.find(repo, id, 1)
-    if not found:
-        raise HTTPException(404, "No such symbol.")
-    s = found[0]
-    try:
-        s["code"] = Toolbox(repo).source(s["path"], s["start"], min(s["end"], s["start"] + 399))
-    except LookupError as e:
-        s["code"], s["problem"] = None, str(e)
-    rel = lambda pat: run(f"MATCH {pat} WHERE o.id <> $i RETURN o.id AS id, o.qname AS name, o.path AS path, o.start AS start, o.test AS test, type(e) AS type, e.conf AS conf, e.lines AS lines "
-                          "ORDER BY o.test, e.conf < 0.9, e.lines[0] LIMIT 60", i=s["id"])
-    s["out"] = rel("(:Entity {id:$i})-[e:CALLS|EXTENDS|IMPLEMENTS]->(o:Symbol)")
-    s["in"] = rel("(:Entity {id:$i})<-[e:CALLS|EXTENDS|IMPLEMENTS|REFERENCES]-(o:Symbol)")
-    s["members"] = run("MATCH (:Entity {id:$i})-[:HAS_MEMBER]->(o:Symbol) RETURN o.id AS id, o.name AS name, o.path AS path, o.start AS start ORDER BY start", i=s["id"])
-    return s
-
-
 @app.get("/api/codebases/{repo}/lines")
 def lines(repo: str, path: str, start: int, end: int):
     first = max(1, start - 6)
@@ -340,23 +341,67 @@ class Ask(BaseModel):
     fresh: bool = False  # skip the cache
 
 
+def on_graph(g, path, line):
+    """The function at a place in the code, as shown in the graph: a class stands for its constructor."""
+    try:
+        return g.target(g.at(path, line)["id"])
+    except AtlasError:
+        return None
+
+
+def show_found(g, e):
+    """Adds the part of the graph that goes with the code found for a question."""
+    for r in e["items"]:
+        path, line = r["at"].rsplit(":", 1)
+        r["node"] = on_graph(g, path, int(line))
+    lit = list(dict.fromkeys(r["node"] for r in e["items"] if r["node"] is not None))
+    near = [b for i in lit for b in g.out[i][:4] if not g.test[b]]
+    return {**e, "part": g.sub([*lit, *near][:max(24, len(lit))]), "lit": lit}
+
+
+def show_sources(g, r):
+    """The code an answer came from: what it cites first, then what the model was given to read."""
+    r = {**r, "citations": [{**c, "node": on_graph(g, c["path"], c["start"])} for c in r["citations"]], "sources": []}
+    spans = [(c["path"], c["start"], c["end"], True) for c in r["citations"] if c["status"] in ("supported", "unchecked")]
+    spans += [(s["path"], s["start"], s["end"], False) for s in r.pop("read", [])]
+    seen = set()
+    for path, a, b, cited in spans:
+        i = on_graph(g, path, a)
+        if i is None or i in seen or len(seen) >= 8:
+            continue
+        try:
+            src = g.source(path)
+        except AtlasError:
+            continue
+        seen.add(i)
+        last = min(len(src), b, a + 7) if b > a else min(len(src), a + 2)
+        r["sources"].append({"id": i, "name": g.name(i), "file": path, "line": a, "cited": cited, "code": [[n, src[n - 1].rstrip()[:200]] for n in range(max(a, 1), last + 1)]})
+    lit = list(dict.fromkeys([c["node"] for c in r["citations"] if c["node"] is not None and c["status"] != "invalid"] + [s["id"] for s in r["sources"]]))
+    return {**r, "part": g.sub(lit), "lit": lit}
+
+
 @app.post("/api/codebases/{repo}/ask")
 def ask(repo: str, body: Ask):
-    """Streams newline-delimited JSON: progress and text as they happen, then one result or error."""
+    """Streams newline-delimited JSON: the code found, then progress and text as they happen, then one result or error."""
+    g = graph.load(repo)
     require_repo(repo)
     m = settings.active()
-    if not m:
-        return JSONResponse({"error": "No model is set up yet.", "code": "no_model"}, 409)
     q, stop = queue.Queue(), threading.Event()
 
     def emit(e):
         if stop.is_set():
             raise sources.Cancelled
-        q.put(e)
+        q.put(show_found(g, e) if e["type"] == "relevant" else e)
 
     def work():
         try:
-            q.put({"type": "result", **agent.ask(repo, body.question, models.backend(m), emit, [(t.question, t.answer) for t in body.history], body.fresh)})
+            if not m:
+                items = agent.look_up(repo, body.question)
+                emit({"type": "relevant", "items": items})
+                q.put({"type": "error", "code": "no_model", "error": ("This is the code that matches. " if items else "") + "For a written answer, choose an AI model in Settings."})
+                return
+            r = agent.ask(repo, body.question, models.backend(m), emit, [(t.question, t.answer) for t in body.history], body.fresh)
+            q.put({"type": "result", **show_sources(g, r)})
         except sources.Cancelled:
             pass
         except AtlasError as e:

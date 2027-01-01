@@ -1,34 +1,27 @@
 export type Codebase = { name: string; status: string; files: number; symbols: number; indexed_at: string; kind: "git" | "upload" | "folder"; origin: string; langs: Record<string, number> }
 export type Job = { id: string; label: string; state: "queued" | "running" | "done" | "failed" | "cancelled"; stage: string; first: string; pct: number | null; error: string | null; repo: string | null; graph: boolean; search: number | null; seconds: number; shown: number | null }
-export type GNode = { id: number; name: string; file: string; line: number; module: string; kind: string; calls: number; callers: number; test?: boolean; entry?: string }
-export type GLink = { source: number; target: number; kind: "call" | "callback" | "implementation"; lines: number[]; guess?: boolean }
+export type GNode = { id: number; name: string; file: string; line: number; module: string; kind: string; calls: number; callers: number; test?: boolean; entry?: string; place?: string; functions?: number; files?: number; alone?: boolean }
+export type GLink = { source: number; target: number; kind: "call" | "callback" | "implementation"; lines: number[]; guess?: boolean; weight?: number }
 export type GraphPart = { nodes: GNode[]; links: GLink[] }
-export type GraphStart = GraphPart & { total: { functions: number; links: number; entries: number } }
-export type GraphPath = GraphPart & { path: number[]; reversed: boolean }
-export type EntryGroup = { module: string; total: number; items: { id: number; name: string; why: string; reach: number }[] }
+export type Around = GraphPart & { focus: number; why: string | null }
+export type Place = GraphPart & { map: boolean; total: number; files: number }
+export type TreeFile = { path: string; functions: number; lines: number; test?: boolean }
+export type Also = { name: string; file: string; q: string }
+export type QRef = { id: number; name: string; file: string; line: number; lines: number; code: [number, string][]; test?: boolean; kind?: GLink["kind"]; guess?: boolean; note?: string; from?: { id: number; file: string; line: number } }
+export type Next = { label: string; q?: string; ask?: string }
+/** An answer read from the graph, without a model. */
+export type Direct = { type: "answer"; kind: string; title: string; text: string; part: GraphPart; lit: number[]; focus: number | null; layout: "flow" | "around" | "map"; refs: QRef[]; more: number; figure?: number | null; path?: number[]; place?: string; also?: Also[]; next?: Next[] }
+export type Missing = { type: "none"; title: string; text: string; near: string[]; next: Next[] }
+export type Suggestion = { kind: "function" | "file"; id?: number; name: string; file: string; line?: number; q: string | null; test?: boolean }
 export type Call = { id: number; name: string; short: string; file: string; line: number; test: boolean; kind: GLink["kind"]; lines: number[]; guess?: boolean }
 export type FnDetail = GNode & { end: number; doc: string; code: string | null; problem?: string; callees: Call[]; from: Call[] }
 export type Provider = { id: string; name: string; kind: string; base_url: string; key_url: string | null; needs_key: boolean; editable_base: boolean; local: boolean; has_key: boolean }
 export type Settings = { active: { provider: string; provider_name: string; model: string; local: boolean } | null; providers: Provider[] }
-export type Ref = { id: string; name: string; kind?: string; at: string; doc?: string }
-export type Component = { name: string; files: number; lines: number; layer: number; used_by: number; depends_on: number; doc: string; top: Ref[]; contents?: FileEntry[] }
-export type FileEntry = { path: string; lines: number; symbols: { id: string; name: string; kind: string }[] }
-export type Graph = { components: Component[]; links: Link[] }
-export type Link = { from: string; to: string; weight: number; back: boolean; evidence: { from: string; to: string; how: string; at: string }[] }
-export type Arch = {
-  repo: string; components: Component[]; links: Link[]; languages: Record<string, number>
-  key_symbols: (Ref & { used_by_files: number; used_by_symbols: number })[]
-  entry_points: (Ref & { why: string })[]; surface: (Ref & { reaches: number })[]; declared: { what: string; target: string }[]
-  cycles: string[][]; external: { name: string; files: number }[]
-}
-export type Hit = { id: string; qname: string; kind: string; path: string; start: number; end: number; signature: string; doc: string }
-export type Rel = { id: string; name: string; path: string; start: number; test: boolean; type: string; conf: number; lines: number[] }
-export type Sym = Hit & { code: string | null; problem?: string; out: Rel[]; in: Rel[]; members: { id: string; name: string }[] }
-export type Citation = { cite: string; path: string; start: number; end: number; status: "supported" | "unconfirmed" | "unchecked" | "unseen" | "invalid"; why?: string }
+export type Citation = { cite: string; path: string; start: number; end: number; status: "supported" | "unconfirmed" | "unchecked" | "unseen" | "invalid"; why?: string; node?: number | null }
 export type Step = { name: string; args: Record<string, unknown> }
-export type Relevant = { id: string; name: string; kind: string; at: string; doc: string; calls: { id: string; name: string }[] }
-export type Answer = { answer: string; citations: Citation[]; steps: Step[]; relevant: Relevant[]; model: string; check: "model" | "words"; added?: number; likely?: { id: string; name: string; path: string; start: number; end: number } | null; seconds: number; cached: boolean }
-export type AskEvent = { type: "tool"; name: string; args: Record<string, unknown> } | { type: "thinking" } | { type: "relevant"; items: Relevant[] } | { type: "repair" } | { type: "checking" } | { type: "text"; text: string } | ({ type: "result" } & Answer) | { type: "error"; error: string }
+export type Relevant = { id: string; name: string; kind: string; at: string; doc: string; calls: { id: string; name: string }[]; node: number | null }
+export type Answer = { answer: string; citations: Citation[]; steps: Step[]; relevant: Relevant[]; part: GraphPart; lit: number[]; sources: { id: number; name: string; file: string; line: number; cited: boolean; code: [number, string][] }[]; model: string; check: "model" | "words"; added?: number; likely?: { id: string; name: string; path: string; start: number; end: number } | null; seconds: number; cached: boolean }
+export type AskEvent = { type: "tool"; name: string; args: Record<string, unknown> } | { type: "thinking" } | { type: "relevant"; items: Relevant[]; part: GraphPart; lit: number[] } | { type: "repair" } | { type: "checking" } | { type: "text"; text: string } | ({ type: "result" } & Answer) | { type: "error"; error: string; code?: string }
 
 export class ApiError extends Error {
   code: string
@@ -46,7 +39,7 @@ async function send(path: string, init?: RequestInit): Promise<Response> {
     r = await fetch("/api" + path, init)
   } catch (e) {
     if ((e as Error).name === "AbortError") throw e
-    throw new ApiError("CodeAtlas is not running. Start it with: atlas serve", "offline")
+    throw new ApiError("CodeAtlas is not running. Start it with: codeatlas serve", "offline")
   }
   if (!r.ok) {
     const j = await r.json().catch(() => ({}))

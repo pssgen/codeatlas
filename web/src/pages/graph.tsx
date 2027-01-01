@@ -1,21 +1,26 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
-import { Box as Cube, ListTree, Maximize, Minus, Plus, RotateCcw, Route, Search, Square, Waypoints, X } from "lucide-react"
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
+import { ArrowLeft, ArrowRight, Box as Cube, FolderTree, Keyboard, Map as MapIcon, Maximize, Minus, Plus, Play, Square } from "lucide-react"
 import { useTheme } from "next-themes"
-import { useSearchParams } from "react-router-dom"
+import { useLocation, useNavigate } from "react-router-dom"
 import { toast } from "sonner"
 
-import { CallCode } from "@/components/call-code"
+import { type Entry, AnswerPanel, describe } from "@/components/answer"
+import { AskBar } from "@/components/ask-bar"
 import { Problem } from "@/components/common"
-import { Badge } from "@/components/ui/badge"
+import { Files } from "@/components/files"
+import { type FnPanel, FunctionPanel, LinesPanel } from "@/components/fn-panel"
+import { Breadcrumb, BreadcrumbEllipsis, BreadcrumbItem, BreadcrumbList, BreadcrumbSeparator } from "@/components/ui/breadcrumb"
 import { Button } from "@/components/ui/button"
-import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group"
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
-import { Skeleton } from "@/components/ui/skeleton"
+import { SidebarTrigger } from "@/components/ui/sidebar"
 import { Spinner } from "@/components/ui/spinner"
-import { type ApiError, type Call, type EntryGroup, type FnDetail, type GLink, type GNode, type GraphPart, type GraphPath, type GraphStart, at, get, post } from "@/lib/api"
+import { type Around, type ApiError, type Direct, type GLink, type GNode, type GraphPart, type Missing, type Place, ApiError as Failure, ask as askModel, at, get, post } from "@/lib/api"
 import { type Engine, type VLink, type VNode, createEngine, webgl } from "@/lib/engine"
+import type { Layout } from "@/lib/layout"
 import { labels, shorten } from "@/lib/path"
-import { useLoad } from "@/lib/state"
+import { useStore } from "@/lib/state"
 import { cn } from "@/lib/utils"
 
 // Distinguishable with the common colour-vision deficiencies. Further modules share grey, and the legend says so.
@@ -23,330 +28,456 @@ const DARK = ["#56b4e9", "#e69f00", "#2fbf8f", "#cc79a7", "#f0e442", "#e8743b", 
 const LIGHT = ["#0072b2", "#b87700", "#00795a", "#a8477d", "#857700", "#c04a00", "#4b55c9", "#4e7d12"]
 // Measured without a graphics card: beyond these, turning the graph is no longer smooth.
 const CAP = { "3d": 220, "2d": 450 }
-const key = (l: { from: number; to: number }) => l.from + ">" + l.to
+const key = (l: { source: number; target: number }) => l.source + ">" + l.target
+const vkey = (l: VLink) => l.from + ">" + l.to
 
-type Panel = { id: number; line?: number; note?: string }
+type PanelState = FnPanel | { kind: "answer"; id: number } | { kind: "lines"; path: string; start: number; end: number }
+/** One step of the exploration: what is on the graph, what is lit, and what is open beside it. */
+type View = {
+  title: string; url: string; minor?: boolean // a small change, such as expanding: back undoes it, the trail does not list it
+  nodes: GNode[]; links: GLink[]; rest?: { nodes: GNode[]; links: GLink[] }
+  layout: Layout["kind"]; lit: number[] | null; path?: number[]; focus: number | null; centre?: number | null // whose callers stand left and calls right
+  panel: PanelState | null; answer?: number; place?: string; map?: boolean; status: string
+  grown?: boolean // the user opened more calls, so nothing is left out on a small screen
+}
+/** A phone has room for about a dozen readable names above the panel. The panel lists everything. */
+function small(v: View): GNode[] {
+  const most = v.panel ? 12 : 24
+  if (!phone() || v.map || v.grown || v.nodes.length <= most + 1) return v.nodes
+  if (v.layout !== "around" || v.centre == null) return v.nodes.slice(0, most)
+  const into = new Set(v.links.filter((l) => l.target === v.centre).map((l) => l.source)), others = v.nodes.filter((n) => n.id !== v.centre)
+  const a = others.filter((n) => into.has(n.id)), b = others.filter((n) => !into.has(n.id)), half = Math.floor((most - 1) / 2)
+  const first = a.slice(0, Math.max(half, most - 1 - b.length))
+  return [...v.nodes.filter((n) => n.id === v.centre), ...first, ...b.slice(0, most - 1 - first.length)]
+}
+
+const useWide = () => useSyncExternalStore((f) => { const m = matchMedia("(min-width: 1024px)"); m.addEventListener("change", f); return () => m.removeEventListener("change", f) }, () => matchMedia("(min-width: 1024px)").matches)
+const same = (a: string, b: string) => new URLSearchParams(a).toString() === new URLSearchParams(b).toString()
+const phone = () => window.innerWidth < 640
+const sides = () => (phone() ? "Callers above, calls below" : "Callers on the left, calls on the right")
+const count = (n: number, one: string, many = one + "s") => `${n.toLocaleString()} ${n === 1 ? one : many}`
 
 export default function GraphPage({ repo }: { repo: string }) {
-  const { resolvedTheme } = useTheme()
-  const dark = resolvedTheme === "dark"
+  const { resolvedTheme } = useTheme(), dark = resolvedTheme === "dark"
+  const { settings } = useStore()
+  const wide = useWide()
   const gl = useMemo(webgl, [])
   const [mode, setMode] = useState<"3d" | "2d">(() => (gl && localStorage.getItem("graph-mode") !== "2d" ? "3d" : "2d"))
-  const box = useRef<HTMLDivElement>(null)
+  const box = useRef<HTMLDivElement>(null), mini = useRef<HTMLCanvasElement>(null), input = useRef<HTMLInputElement>(null)
   const engine = useRef<Engine | null>(null)
-  const nodes = useRef(new Map<number, VNode>())
-  const links = useRef(new Map<string, VLink>())
+  const nodes = useRef(new Map<number, VNode>()), links = useRef(new Map<string, VLink>())
   const lit = useRef<{ ids: Set<number>; keys: Set<string>; focus: number | null }>({ ids: new Set(), keys: new Set(), focus: null })
-  const age = useRef(0)
-  const [panel, setPanel] = useState<Panel | null>(null)
-  const chosen = useRef<number | null>(null)
+  const past = useRef<View[]>([]), now = useRef(-1)
+  const [, tick] = useState(0)
+  const redraw = () => tick((n) => n + 1)
+  const view = past.current[now.current] as View | undefined
+  const answers = useRef<Entry[]>([])
+  const stop = useRef<AbortController | null>(null)
   const [hover, setHover] = useState<VNode | null>(null)
-  const [picking, setPicking] = useState<number | null>(null) // first end of "path to"
-  const pick = useRef<number | null>(null)
-  const [total, setTotal] = useState<GraphStart["total"] | null>(null)
-  const [view, setView] = useState("Starting points and what they call")
+  const [picking, setPicking] = useState<{ id: number; name: string } | null>(null) // first end of "path to"
+  const pick = useRef(picking)
+  pick.current = picking
+  const [only, setOnly] = useState<string | null>(null)
   const [error, setError] = useState<ApiError | null>(null)
-  const [busy, setBusy] = useState(true)
-  const [modules, setModules] = useState<[string, number][]>([])
-  const colour = useRef(new Map<string, number>())
-  const [params, setParams] = useSearchParams()
+  const [busy, setBusy] = useState(0)
+  const [files, setFiles] = useState(false), [keys, setKeys] = useState(false)
+  const colour = useRef(new Map<string, number>()), group = useRef<(n: GNode) => string>((n) => n.module)
+  const [legend, setLegend] = useState<[string, number][]>([])
+  const location = useLocation(), navigate = useNavigate()
+
+  // --- drawing
 
   const look = useCallback(() => {
     const palette = dark ? DARK : LIGHT, grey = dark ? "#8b8f94" : "#767b80", bg = dark ? "#0a0a0a" : "#ffffff"
     const dimNode = dark ? "#2a2d30" : "#dfe2e5", dimLink = dark ? "#1d1f21" : "#eceef0"
     return {
-      background: bg, text: dark ? "#f4f4f5" : "#18181b", faint: dark ? "#9ca3af" : "#6b7280",
-      node: (n: VNode) => {
-        if (lit.current.ids.size && !lit.current.ids.has(n.id)) return dimNode
-        return palette[colour.current.get(n.module) ?? 99] ?? grey
-      },
+      background: bg, text: dark ? "#f4f4f5" : "#18181b", faint: dark ? "#9ca3af" : "#6b7280", dim: dark ? "#62666c" : "#a5a9ae",
+      node: (n: VNode) => (n.rest || (lit.current.ids.size && !lit.current.ids.has(n.id)) ? dimNode : palette[colour.current.get(group.current(n)) ?? 99] ?? grey),
       link: (l: VLink) => {
-        if (lit.current.keys.size || lit.current.ids.size) { if (!lit.current.keys.has(key(l))) return dimLink; if (l.from === lit.current.focus) return dark ? "#56b4e9" : "#0072b2"; if (l.to === lit.current.focus) return dark ? "#2fbf8f" : "#00795a" }
+        if (l.rest) return dimLink
+        if (lit.current.ids.size) { if (!lit.current.keys.has(vkey(l))) return dimLink; if (l.from === lit.current.focus) return dark ? "#56b4e9" : "#0072b2"; if (l.to === lit.current.focus) return dark ? "#2fbf8f" : "#00795a" }
         if (l.side) return l.guess ? (dark ? "#4f3319" : "#ecd3bb") : dark ? "#33373c" : "#d3d7db"
         return l.guess ? (dark ? "#c87425" : "#c9772b") : l.kind === "call" ? (dark ? "#9da3ab" : "#7d838a") : dark ? "#8f7cc9" : "#8a74cc"
       },
     }
   }, [dark])
 
-  /** Highlight one function with its direct callers and callees, or the current path. */
-  const light = useCallback((id: number | null, path?: number[]) => {
-    const ids = new Set<number>(), keys = new Set<string>()
-    if (path) path.forEach((n, i) => { ids.add(n); if (i) { keys.add(path[i - 1] + ">" + n); keys.add(n + ">" + path[i - 1]) } })
-    else if (id !== null) { ids.add(id); for (const l of links.current.values()) if (l.from === id || l.to === id) { ids.add(l.from); ids.add(l.to); keys.add(key(l)) } }
-    lit.current = { ids, keys, focus: path ? null : id }
+  /** What stands out: the answer, or one function with what touches it. Everything else fades. */
+  const light = useCallback((v: View | undefined, over?: number | null) => {
+    const ids = new Set<number>(), ks = new Set<string>(), one = over ?? (v && !v.lit ? v.focus : null)
+    if (one !== null && one !== undefined) { ids.add(one); for (const l of links.current.values()) if (l.from === one || l.to === one) { ids.add(l.from); ids.add(l.to); ks.add(vkey(l)) } }
+    else if (v?.path) v.path.forEach((n, i, p) => { ids.add(n); if (i) { ks.add(p[i - 1] + ">" + n); ks.add(n + ">" + p[i - 1]) } })
+    else if (v?.lit) { v.lit.forEach((n) => ids.add(n)); for (const l of links.current.values()) if (ids.has(l.from) && ids.has(l.to)) ks.add(vkey(l)) }
+    lit.current = { ids, keys: ks, focus: one ?? v?.focus ?? null }
     engine.current?.restyle()
   }, [])
 
-  /** Put nodes on screen: together with what is there, or instead of it. */
-  const show = useCallback((part: { nodes: GNode[]; links: GLink[] }, how: "add" | "replace", near?: number) => {
-    const t = ++age.current, N = nodes.current, L = links.current
-    if (how === "replace") { N.clear(); L.clear() }
-    const from = near !== undefined ? N.get(near) : undefined
-    for (const n of part.nodes) {
-      const old = N.get(n.id)
-      if (old) { old.added = t; continue }
-      N.set(n.id, { ...n, added: t, ...(from?.x !== undefined && { x: from.x, y: from.y, z: from.z ?? 0 }) })
-    }
-    for (const l of part.links) if (N.has(l.source) && N.has(l.target)) { const v = { ...l, from: l.source, to: l.target }; if (!L.has(key(v))) L.set(key(v), v) }
-    const over = N.size - CAP[mode]
-    if (over > 0) {
-      const keep = new Set([near, chosen.current])
-      const gone = [...N.values()].filter((n) => n.added < t && !keep.has(n.id)).sort((a, b) => a.added - b.added || Number(!!a.entry) - Number(!!b.entry)).slice(0, over)
-      for (const n of gone) N.delete(n.id)
-      for (const [k, l] of L) if (!N.has(l.from) || !N.has(l.to)) L.delete(k)
-      if (gone.length) toast(`Hid ${gone.length} older functions to keep the graph smooth.`)
-    }
-    const count = new Map<string, number>()
-    for (const n of N.values()) count.set(n.module, (count.get(n.module) ?? 0) + 1)
-    const top = [...count].sort((a, b) => b[1] - a[1])
-    for (const [m] of top) if (!colour.current.has(m)) { const used = new Set([...colour.current].filter(([x]) => count.has(x)).map(([, c]) => c)); const free = DARK.findIndex((_, i) => !used.has(i)); if (free >= 0) colour.current.set(m, free) }
-    setModules(top)
-    // Same name in several places, such as main: say which one.
-    const same = new Map<string, number>()
-    for (const n of N.values()) same.set(n.name, (same.get(n.name) ?? 0) + 1)
-    const short = labels(top.map(([m]) => m)), files = labels([...new Set([...N.values()].map((n) => n.file))])
-    const within = new Set<string>(), twice = new Set<string>()
-    for (const n of N.values()) { const k = n.name + "|" + n.module; if (within.has(k)) twice.add(k); within.add(k) }
-    for (const n of N.values()) n.label = same.get(n.name)! > 1 ? `${n.name} (${twice.has(n.name + "|" + n.module) ? files.get(n.file) : short.get(n.module)!.replace(/^\((.*)\)$/, "$1")})` : undefined
-    engine.current?.set([...N.values()], [...L.values()])
-    engine.current?.frame(near === undefined ? undefined : [near, ...part.nodes.map((n) => n.id)])
-  }, [mode])
+  /** Puts a view on the screen. Functions that stay glide to their new place. */
+  const paint = useCallback((v: View) => {
+    const old = nodes.current, N = new Map<number, VNode>(), L = new Map<string, VLink>()
+    const list = small(v).slice(0, CAP[mode]), have = new Set(list.map((n) => n.id))
+    const from = v.focus !== null ? old.get(v.focus) : undefined
+    const add = (n: GNode, rest: boolean) => { const o = old.get(n.id), same = o && (o.place ?? "") === (n.place ?? ""); N.set(n.id, { ...n, added: 0, rest, ...(rest && same && { tx: o.tx, ty: o.ty, side: o.side }), ...(same && o.x !== undefined ? { x: o.x, y: o.y, z: o.z ?? 0 } : from?.x !== undefined && !rest ? { x: from.x, y: from.y, z: from.z ?? 0 } : {}) }) }
+    for (const n of list) add(n, false)
+    // ids of parts are only unique within one map
+    const rest = phone() ? undefined : v.rest, clash = list.some((n) => n.place !== undefined)
+    for (const n of rest?.nodes ?? []) if (!have.has(n.id) && !(clash && n.place !== undefined)) add(n, true)
+    for (const l of [...v.links, ...(rest?.links ?? [])]) { const a = N.get(l.source), b = N.get(l.target); if (a && b && !L.has(key(l))) L.set(key(l), { ...l, from: l.source, to: l.target, rest: a.rest || b.rest }) }
 
-  const attempt = useCallback(async (f: () => Promise<void>) => { setBusy(true); try { await f() } catch (e) { toast.error((e as Error).message) } setBusy(false) }, [])
+    // colours: by folder on the map, by module in a graph, by file when it all is one module
+    const mine = [...N.values()].filter((n) => !n.rest)
+    const modules = new Set(mine.map((n) => n.module))
+    group.current = mine.some((n) => n.place !== undefined) ? (n) => (n.alone ? n.file.slice(0, Math.max(0, n.file.lastIndexOf("/"))) || "(root)" : n.file.split("/").slice(0, 2).join("/")) : modules.size < 2 ? (n) => n.file : (n) => n.module
+    const sizes = new Map<string, number>()
+    for (const n of mine) sizes.set(group.current(n), (sizes.get(group.current(n)) ?? 0) + 1)
+    const top = [...sizes].sort((a, b) => b[1] - a[1])
+    for (const [m] of top) if (!colour.current.has(m)) { const used = new Set([...colour.current].filter(([x]) => sizes.has(x)).map(([, c]) => c)); const free = DARK.findIndex((_, i) => !used.has(i)); if (free >= 0) colour.current.set(m, free) }
+    setLegend(top)
+
+    // Same name in several places, such as main: say which one.
+    const places = mine.filter((n) => n.place !== undefined), short = labels(places.map((n) => n.name))
+    for (const n of places) { n.label = short.get(n.name); n.sub = count(n.functions!, "function") }
+    const same = new Map<string, number>()
+    for (const n of mine) same.set(n.name, (same.get(n.name) ?? 0) + 1)
+    const where = labels([...new Set(mine.map((n) => n.file))])
+    for (const n of mine) if (n.place === undefined && same.get(n.name)! > 1) n.label = `${n.name} (${where.get(n.file)})`
+
+    nodes.current = N; links.current = L
+    setOnly(null)
+    light(v)
+    engine.current?.set([...N.values()], [...L.values()], { kind: v.layout, focus: v.centre })
+    engine.current?.frame(v.path ?? v.lit ?? (v.focus !== null ? [...lit.current.ids] : undefined))
+  }, [light, mode])
+
+  // --- steps: every one can be undone with Back, in the page or in the browser
+
+  const open = useCallback((v: View, how: "push" | "replace" = "push") => {
+    setError(null); setPicking(null)
+    const first = now.current < 0
+    if (how === "push" && !first) { past.current = [...past.current.slice(0, now.current + 1), v]; now.current++ } else if (first) { past.current = [v]; now.current = 0 } else past.current[now.current] = v
+    navigate({ search: v.url }, { state: { v: now.current }, replace: first || how === "replace" })
+    paint(v); redraw()
+  }, [navigate, paint])
+  /** Changes the current step without adding one. */
+  const amend = useCallback((change: Partial<View>, again = false) => { const v = { ...past.current[now.current], ...change }; past.current[now.current] = v; if (again) paint(v); else light(v); redraw() }, [light, paint])
+  const jump = useCallback((i: number) => {
+    const v = past.current[i], by = i - now.current
+    if (!v || !by) return
+    now.current = i; setPicking(null); paint(v); redraw() // at once; the address follows
+    navigate(by)
+  }, [navigate, paint])
+
+  const attempt = useCallback(async (f: () => Promise<void>) => { setBusy((b) => b + 1); try { await f() } catch (e) { if (now.current < 0) setError(e as ApiError); else toast.error((e as Error).message) } setBusy((b) => b - 1) }, [])
+  /** The current picture, to stay in the background of the next. */
+  const behind = () => { const v = past.current[now.current]; return v && v.nodes.length ? { nodes: v.nodes.slice(0, 70), links: v.links } : undefined }
+
+  const openPlace = useCallback((place: string) => attempt(async () => {
+    const r = await get<Place>(at(repo, "graph/place", { path: place, room: phone() ? 12 : 26 }))
+    const name = place.split("/").pop()!, more = /^\*\d+$/.test(name)
+    open({
+      title: !place ? "Overview" : more ? "More parts" : name, url: place ? "?in=" + encodeURIComponent(place) : "", nodes: r.nodes, links: r.links, layout: r.map ? "map" : "flow", lit: null, focus: null, panel: null, place, map: r.map,
+      status: r.map ? `${count(r.total, "function")} in ${count(r.files, "file")}. Arrows point to what is called; calls from tests are left out. Click a part to open it.` : r.nodes.length < r.total ? `The ${r.nodes.length} most connected of ${count(r.total, "function")}` : count(r.total, "function"),
+    })
+  }), [attempt, open, repo])
 
   const select = useCallback((id: number, line?: number, note?: string) => {
-    chosen.current = id; setPanel({ id, line, note }); light(id)
-    // after the panel has taken its space
-    setTimeout(() => engine.current?.frame([...lit.current.ids]), 60)
-  }, [light])
+    const v = past.current[now.current], n = nodes.current.get(id)
+    if (!v || !n) return
+    if (v.panel?.kind === "function" && v.panel.id === id) return amend({ panel: { ...v.panel, line, note }, focus: id, lit: null })
+    open({ ...v, title: n.name, url: `?fn=${encodeURIComponent(`${n.file}:${n.line}`)}`, minor: false, focus: id, lit: null, path: undefined, panel: { kind: "function", id, line, note }})
+  }, [amend, open])
 
-  /** Bring a function into view, adding it and its links when it is not on screen. */
-  const goTo = useCallback((id: number, near?: number) => attempt(async () => {
-    if (!nodes.current.has(id)) show(await get<GraphPart>(at(repo, `graph/trace`, { id, cap: 12 })), "add", near)
-    if (near !== undefined) { const e = await post<GraphPart>(at(repo, "graph/expand"), { id, way: "out", have: [...nodes.current.keys()] }); show({ nodes: e.nodes.filter((n) => nodes.current.has(n.id)), links: e.links }, "add") }
-    select(id)
-  }), [attempt, repo, select, show])
+  const around = useCallback(async (id: number, near?: number, line?: number, also?: FnPanel["also"]) => {
+    const r = await get<Around>(at(repo, "graph/around", { id, keep: near ?? -1 })), n = r.nodes.find((x) => x.id === id)!
+    open({ title: n.name, url: `?fn=${encodeURIComponent(`${n.file}:${n.line}`)}`, nodes: r.nodes, links: r.links, rest: behind(), layout: "around", centre: id, lit: r.why ? r.nodes.map((x) => x.id) : null, focus: id, panel: { kind: "function", id, line, also }, answer: past.current[now.current]?.answer, status: r.why ?? sides() })
+  }, [open, repo])
+  /** Flies to a function: within the picture when it is there, otherwise to a new one around it. */
+  const goTo = useCallback((id: number, line?: number, near?: number) => {
+    const n = nodes.current.get(id)
+    if (n && !n.rest) select(id, line)
+    else void attempt(() => around(id, near, line))
+  }, [around, attempt, select])
 
-  const expand = useCallback((id: number, way: "out" | "in") => attempt(async () => {
-    const r = await post<GraphPart & { left: number }>(at(repo, "graph/expand"), { id, way, have: [...nodes.current.keys()] })
-    if (r.nodes.length < 2) toast(way === "out" ? "Every function it calls is already shown." : "Every caller is already shown.")
-    show(r, "add", id)
-    select(id)
-    if (r.left) toast(`${r.left} more not shown. They are listed in the panel.`)
-  }), [attempt, repo, select, show])
+  const openLines = useCallback((path: string, start: number, end: number) => { const v = past.current[now.current]; open({ ...v, title: path.split("/").pop()!, minor: true, panel: { kind: "lines", path, start, end } }) }, [open])
 
-  const path = useCallback((a: number, b: number) => attempt(async () => {
-    setPicking(null); pick.current = null
-    const r = await get<GraphPath>(at(repo, "graph/path", { a, b }))
-    const name = (i: number) => r.nodes.find((n) => n.id === i)!.name
-    if (!r.path.length) return void toast(`No chain of calls connects ${name(a)} and ${name(b)}. They may still meet at run time in a way the code does not show.`)
-    show(r, "replace")
-    setView(`${r.reversed ? "The calls run the other way: " : "Path: "}${name(r.path[0])} to ${name(r.path.at(-1)!)}, ${r.path.length - 1} ${r.path.length === 2 ? "step" : "steps"}`)
-    setPanel({ id: r.path[0], line: r.links[0]?.lines[0] }); chosen.current = r.path[0]
-    light(null, r.path)
-  }), [attempt, repo, show, light])
+  // --- questions
 
-  const trace = useCallback((id: number, name: string) => attempt(async () => {
-    const r = await get<GraphPart & { cut: boolean }>(at(repo, "graph/trace", { id, cap: window.innerWidth < 640 ? 18 : 40 }))
-    setPanel(null); chosen.current = null; light(null) // the whole width, with everything lit
-    show(r, "replace")
-    setView(`Everything ${name} sets in motion${r.cut ? ", nearest first. +3 means three more calls" : ""}`)
-  }), [attempt, repo, show, light])
-
-  const reset = useCallback(async () => {
-    setBusy(true); setError(null); setPanel(null); setPicking(null); pick.current = null; chosen.current = null
-    lit.current = { ids: new Set(), keys: new Set(), focus: null }
+  const askWritten = useCallback(async (q: string) => {
+    stop.current?.abort()
+    const id = answers.current.length, ctl = (stop.current = new AbortController())
+    const history = answers.current.filter((e) => e.answer).slice(-4).map((e) => ({ question: e.q, answer: e.answer!.answer.slice(0, 20000) }))
+    const again = answers.current.some((e) => e.q === q && e.answer)
+    answers.current.push({ q, status: "working", note: "Looking for the code" })
+    const back = behind(), cur = past.current[now.current]
+    open({ ...cur, title: q, url: "?q=" + encodeURIComponent(q), minor: false, panel: { kind: "answer", id }, answer: id, lit: cur.lit ?? [], focus: null, path: undefined })
+    const edit = (f: (e: Entry) => Partial<Entry>) => { answers.current[id] = { ...answers.current[id], ...f(answers.current[id]) }; redraw() }
+    /** The functions of this answer, when its step is still the one on screen or anywhere in the history. */
+    const place = (part: GraphPart, on: number[], status: string) => {
+      if (!part.nodes.length) return
+      past.current.forEach((v, i) => {
+        if (v.answer !== id || v.panel?.kind !== "answer") return
+        const had = new Set(v.rest ? v.nodes.map((n) => n.id) : []), fresh = !v.rest || part.nodes.some((n) => !had.has(n.id))
+        const both = v.rest ? { nodes: [...v.nodes, ...part.nodes.filter((n) => !had.has(n.id))], links: [...v.links, ...part.links] } : part
+        const next: View = { ...v, ...both, rest: v.rest ?? back ?? { nodes: [], links: [] }, layout: "flow", lit: on, map: false, place: undefined, status }
+        past.current[i] = next
+        if (i === now.current) { if (fresh) paint(next); else light(next) }
+      })
+      redraw()
+    }
+    const start = performance.now()
     try {
-      const s = await get<GraphStart>(at(repo, "graph", window.innerWidth < 640 ? { starts: 4, cap: 18 } : { starts: 7, cap: 42 }))
-      setTotal(s.total); setView("Starting points and what they call")
-      show(s, "replace")
-    } catch (e) { setError(e as ApiError) }
-    setBusy(false)
-  }, [repo, show])
+      let ended = false
+      await askModel(repo, { question: q, history, fresh: again }, ctl.signal, (ev) => {
+        if (ev.type === "tool") edit(() => ({ note: describe(ev), text: "" }))
+        else if (ev.type === "relevant") { edit(() => ({ relevant: ev.items, note: ev.items.length ? "Found the code. Writing the answer" : "Writing the answer", seconds: (performance.now() - start) / 1000 })); place(ev.part, ev.lit, "The code that matches the question, and what it calls") }
+        else if (ev.type === "thinking") edit((e) => ({ note: e.relevant?.length ? "Found the code. Writing the answer" : "Thinking", text: "" }))
+        else if (ev.type === "checking") edit(() => ({ note: "Checking the answer against the code" }))
+        else if (ev.type === "repair") edit(() => ({ note: "Correcting the answer", text: "" }))
+        else if (ev.type === "text") edit((e) => ({ text: (e.text ?? "") + ev.text }))
+        else if (ev.type === "error") { ended = true; edit(() => ({ status: "failed", error: ev.error, code: ev.code })) }
+        else { ended = true; edit(() => ({ status: "done", answer: ev, text: "" })); if (ev.lit.length) place(ev.part, ev.lit, "The code this answer came from") }
+      })
+      if (!ended) edit(() => ({ status: "failed", error: "The connection closed before the answer was complete." }))
+    } catch (e) {
+      if ((e as Error).name === "AbortError") edit(() => ({ status: "stopped" }))
+      else edit(() => ({ status: "failed", error: e instanceof Failure ? e.message : "The connection was lost. Try again." }))
+    }
+  }, [light, open, paint, repo])
 
-  // The engine is rebuilt only when switching between 3D and 2D; the functions on screen stay.
-  const on = useRef({ select, expand, path })
-  on.current = { select, expand, path }
+  const ask = useCallback((q: string, model = false) => {
+    const first = pick.current
+    if (first) q = `path from ${nodes.current.get(first.id)?.file ?? ""}:${nodes.current.get(first.id)?.line ?? ""} to ${q}`
+    setPicking(null)
+    if (model) return void askWritten(q)
+    return attempt(async () => {
+      const v = past.current[now.current], focus = v?.focus ?? null
+      const r = await post<Direct | Missing | { type: "ask" }>(at(repo, "graph/query"), { q, focus })
+      if (r.type === "ask") { if (now.current < 0) await openPlace(""); return void askWritten(q) }
+      const url = "?q=" + encodeURIComponent(q)
+      if (r.type === "answer" && r.kind === "function") {
+        const n = r.part.nodes.find((x) => x.id === r.focus)!
+        return open({ title: n.name, url, nodes: r.part.nodes, links: r.part.links, rest: behind(), layout: "around", centre: r.focus, lit: r.text ? r.lit : null, focus: r.focus, panel: { kind: "function", id: r.focus!, also: r.also }, answer: v?.answer, status: r.text || sides() })
+      }
+      if (now.current < 0 && r.type === "none") await openPlace("")
+      const id = answers.current.push({ q, direct: r }) - 1
+      if (r.type === "none") return open({ ...past.current[now.current], title: q, url, panel: { kind: "answer", id }, answer: id })
+      open({ title: r.title, url, nodes: r.part.nodes, links: r.part.links, rest: r.layout === "map" ? undefined : behind(), layout: r.layout, centre: r.focus, lit: r.layout === "map" || r.kind === "place" ? null : r.lit, path: r.path, focus: r.layout === "around" ? r.focus : null, panel: r.kind === "map" ? null : { kind: "answer", id }, answer: id, place: r.place, map: r.layout === "map", status: r.kind === "path" && r.path ? `${count(r.path.length - 1, "step")}, ${phone() ? "from top to bottom" : "from left to right"}` : r.layout === "around" ? sides() : "" })
+    })
+  }, [askWritten, attempt, open, openPlace, repo])
+
+  // --- opening and closing calls
+
+  /** The same picture, now about this function; the panel follows when it shows a function. */
+  const about = (v: View, id: number): Partial<View> => ({ minor: v.panel?.kind !== "function" || v.panel.id === id, focus: id, lit: null, path: undefined, ...(v.panel?.kind === "function" && v.panel.id !== id && { title: nodes.current.get(id)?.name ?? v.title, panel: { kind: "function", id } }) })
+  const expand = useCallback((id: number, way: "out" | "in") => attempt(async () => {
+    const v = past.current[now.current], r = await post<GraphPart & { left: number }>(at(repo, "graph/expand"), { id, way, have: v.nodes.filter((n) => n.place === undefined && nodes.current.has(n.id)).map((n) => n.id) })
+    const have = new Set(v.nodes.filter((n) => nodes.current.has(n.id)).map((n) => n.id)), seen = new Set(v.links.map(key)), fresh = r.nodes.filter((n) => !have.has(n.id))
+    if (!fresh.length) { const name = nodes.current.get(id)?.name; return void toast(way === "out" ? `Every function ${name} calls is already shown.` : `Every caller of ${name} is already shown.`) }
+    open({ ...v, ...about(v, id), grown: true, nodes: [...v.nodes.filter((n) => nodes.current.has(n.id)), ...fresh], links: [...v.links, ...r.links.filter((l) => !seen.has(key(l)))], status: r.left ? `${r.left} more are listed in the panel` : v.status })
+  }), [attempt, open, repo])
+
+  const collapse = useCallback((id: number) => {
+    const v = past.current[now.current], out = new Map<number, number[]>()
+    for (const l of v.links) if (l.source !== l.target) out.set(l.source, [...(out.get(l.source) ?? []), l.target])
+    const walk = (from: number[], skip: number | null) => { const seen = new Set(from); for (const todo = [...from]; todo.length;) { const a = todo.pop()!; if (a !== skip) for (const b of out.get(a) ?? []) if (!seen.has(b)) { seen.add(b); todo.push(b) } } return seen }
+    const below = walk([id], null)
+    const keep = walk([...v.nodes.filter((n) => !below.has(n.id)).map((n) => n.id), id], id) // what something else still leads to
+    const left = v.nodes.filter((n) => keep.has(n.id))
+    if (left.length === v.nodes.length || left.length < 2) return void toast(left.length < 2 ? "Only this function would be left, so its calls stay." : "Other functions shown here also call these, so they stay.")
+    open({ ...v, ...about(v, id), nodes: left, links: v.links.filter((l) => keep.has(l.source) && keep.has(l.target) && l.source !== id) })
+  }, [open])
+
+  const up = useCallback(() => {
+    const v = past.current[now.current], f = v?.focus !== null ? nodes.current.get(v?.focus ?? -1) : undefined
+    const file = f?.file ?? (v && !v.map && v.place ? undefined : v?.nodes[0]?.file)
+    void openPlace(v?.place ? v.place.replace(/\/?[^/]*$/, "") : file && v && !v.map && new Set(v.nodes.map((n) => n.file)).size === 1 ? file.replace(/\/?[^/]*$/, "") : "")
+  }, [openPlace])
+
+  // --- the engine; rebuilt only when switching between 3D and 2D
+
+  const act = useRef({ select, expand, collapse, openPlace, ask, goTo, up, amend })
+  act.current = { select, expand, collapse, openPlace, ask, goTo, up, amend }
+  const barred = useRef(wide)
+  barred.current = wide
   useEffect(() => {
-    let dead = false
-    let made: Engine | null = null, later: ReturnType<typeof setTimeout> | undefined
+    let dead = false, made: Engine | null = null, later: ReturnType<typeof setTimeout> | undefined
     createEngine(box.current!, {
-      mode, look: look(),
-      rank: (n) => (lit.current.ids.size ? (lit.current.focus === n.id ? 900 : lit.current.ids.has(n.id) ? 100 : -1) : n.entry ? 10 + Math.min(n.calls, 9) : Math.min(n.callers, 9) / 10),
-      onHover: (n) => { setHover(n); if (pick.current === null) light(n ? n.id : chosen.current) },
-      onClick: (n) => { if (pick.current !== null) void on.current.path(pick.current, n.id); else { light(n.id); clearTimeout(later); later = setTimeout(() => on.current.select(n.id), 280) } }, // opening the panel moves the graph, so wait for a second click
-      onDouble: (n) => { clearTimeout(later); void on.current.expand(n.id, "out") },
-      onLink: (l) => { on.current.select(l.from, l.lines[0], `${nodes.current.get(l.from)?.name} ${l.kind === "call" ? "calls" : l.kind === "callback" ? "hands over" : "may run"} ${nodes.current.get(l.to)?.name}`) },
-      onBackground: () => { chosen.current = null; setPanel(null); light(null) },
+      mode, look: look(), mini: mini.current,
+      inset: (w) => (barred.current && document.querySelector("[data-hint]") ? { t: 56, b: 196, l: 26, r: 26 } : !barred.current ? { t: 44, b: w < 640 ? 14 : 60, l: 12, r: w < 640 ? 54 : 14 } : w < 896 ? { t: 56, b: 168, l: 22, r: 22 } : { t: 56, b: 112, l: 26, r: 26 }),
+      rank: (n) => (n.rest ? -1 : n.place !== undefined ? 50 + n.functions! / 1e6 : lit.current.ids.size ? (lit.current.focus === n.id ? 900 : lit.current.ids.has(n.id) ? 100 + Math.min(n.callers, 9) / 10 : -0.5) : n.entry ? 10 + Math.min(n.calls, 9) : Math.min(n.callers, 9) / 10),
+      onHover: (n) => { setHover(n); const v = past.current[now.current]; if (!v?.lit && !n?.rest) light(v, n && n.place === undefined ? n.id : undefined) },
+      onClick: (n) => {
+        if (n.place !== undefined) return void act.current.openPlace(n.place)
+        if (pick.current !== null) return void act.current.ask(`${n.file}:${n.line}`)
+        clearTimeout(later); later = setTimeout(() => act.current.goTo(n.id), 260) // opening the panel moves the graph, so wait for a second click
+      },
+      onDouble: (n) => { clearTimeout(later); if (n.place === undefined) void act.current.expand(n.id, "out") },
+      onToggle: (n, more) => { clearTimeout(later); if (more) void act.current.expand(n.id, "out"); else act.current.collapse(n.id) },
+      onLink: (l) => { if (!l.rest && !l.weight) act.current.select(l.from, l.lines[0], `${nodes.current.get(l.from)?.name} ${l.kind === "call" ? "calls" : l.kind === "callback" ? "hands over" : "may run"} ${nodes.current.get(l.to)?.name}`) },
+      onBackground: () => { const v = past.current[now.current]; if (v?.panel?.kind === "function" && !v.lit) act.current.amend({ panel: null, focus: null }) },
+      onZoomPast: (way, n) => { if (way === "in") void act.current.openPlace(n!.place!); else if (past.current[now.current]?.place !== "") act.current.up() },
     }).then((e) => {
       if (dead) return e.destroy()
       made = engine.current = e
-      if (nodes.current.size) {
-        for (const n of nodes.current.values()) { delete n.x; delete n.y; delete n.z; delete n.fx; delete n.fy; delete n.fz; delete n.moved }
-        const fresh = [...links.current.values()].map((l) => ({ ...l, source: l.from, target: l.to }))
-        links.current = new Map(fresh.map((l) => [key(l), l]))
-        e.set([...nodes.current.values()], fresh)
-        e.frame(chosen.current === null ? undefined : [...lit.current.ids])
-      }
+      nodes.current = new Map() // both engines write into the nodes, so they are made anew
+      if (past.current[now.current]) paint(past.current[now.current])
     }, (e) => { console.error(e); if (!dead && mode === "3d") { toast("3D could not start here, so this is the 2D view."); setMode("2d") } })
     return () => { dead = true; clearTimeout(later); engine.current = null; made?.destroy() }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mode, repo])
   useEffect(() => { engine.current?.restyle(look()) }, [look])
-  useEffect(() => { void reset() }, [repo]) // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => {
-    const p = params.get("at")
-    if (!p || busy) return
-    const i = p.lastIndexOf(":")
-    setParams({}, { replace: true })
-    void get<GNode>(at(repo, "graph/at", { path: p.slice(0, i), line: Number(p.slice(i + 1)) })).then((n) => goTo(n.id), (e) => toast.error(e.message))
-  }, [params, busy, repo, goTo, setParams])
 
-  const names = useMemo(() => labels(modules.map(([m]) => m)), [modules])
+  // --- the address: each step has one, so that Back works and a link opens the same view
+
+  const load = useCallback(() => {
+    const p = new URLSearchParams(window.location.search)
+    const fn = p.get("fn"), q = p.get("q")
+    if (fn) return void ask(fn)
+    if (q) return void ask(q)
+    void openPlace(p.get("in") ?? "")
+  }, [ask, openPlace])
+  useEffect(() => {
+    const v = (location.state as { v?: number } | null)?.v
+    if (v !== undefined && past.current[v] && same(past.current[v].url, location.search)) { if (v !== now.current) { now.current = v; setPicking(null); paint(past.current[v]); redraw() } return }
+    if (v !== undefined || now.current < 0) { past.current = []; now.current = -1 }
+    load()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [location.key])
+  useEffect(() => () => stop.current?.abort(), [])
+  // Load a local model as soon as the page opens, so that the first answer starts sooner.
+  const local = settings?.active?.local
+  useEffect(() => { if (local) post("/settings/warm").catch(() => {}) }, [local])
+
+  const close = useCallback(() => { const v = past.current[now.current]; if (v?.panel) amend({ panel: null, ...(v.panel.kind === "function" ? { focus: null } : {}) }, phone()) }, [amend])
   const swap = () => { const m = mode === "3d" ? "2d" : "3d"; localStorage.setItem("graph-mode", m); setMode(m) }
-  const arrive = (id: number) => (picking !== null ? path(picking, id) : goTo(id))
-  return (
-    <main className="flex min-h-0 flex-1 flex-col overflow-hidden lg:flex-row">
-      <div className="relative min-h-0 min-w-0 flex-1 overflow-hidden" data-graph={mode}>
-        <div ref={box} className="absolute inset-0 touch-none" role="application" aria-label="Call graph. Use search to reach a function by keyboard." />
-        {error && <div className="absolute inset-0 grid place-items-center p-4"><div className="max-w-md"><Problem title="Could not load the graph" retry={() => void reset()}>{error.message}</Problem></div></div>}
-        <div className="pointer-events-none absolute inset-x-0 top-0 flex flex-wrap items-start gap-2 p-3 [&>*]:pointer-events-auto">
-          <Finder repo={repo} go={arrive} />
-          <Starts repo={repo} count={total?.entries} go={(id, name) => void trace(id, name)} />
-          <Button variant="outline" className="bg-background" onClick={() => void reset()}><RotateCcw /> Reset</Button>
-        </div>
-        {picking !== null && (
-          <div role="status" className="absolute inset-x-3 top-16 mx-auto flex w-fit max-w-[calc(100%-1.5rem)] items-center gap-3 rounded-lg border bg-background px-3 py-2 text-sm shadow-sm">
-            Choose the other function: click it, or search for it. <Button size="icon-sm" variant="ghost" aria-label="Cancel" onClick={() => { setPicking(null); pick.current = null }}><X /></Button>
-          </div>
-        )}
-        <div className="absolute right-3 bottom-3 flex flex-col gap-1">
-          <Button size="icon" variant="outline" className="bg-background" aria-label="Zoom in" onClick={() => engine.current?.zoom(1.4)}><Plus /></Button>
-          <Button size="icon" variant="outline" className="bg-background" aria-label="Zoom out" onClick={() => engine.current?.zoom(1 / 1.4)}><Minus /></Button>
-          <Button size="icon" variant="outline" className="bg-background" aria-label="Fit to screen" onClick={() => engine.current?.fit()}><Maximize /></Button>
-          <Button size="icon" variant="outline" className="bg-background" disabled={!gl} aria-label={mode === "3d" ? "Switch to 2D" : gl ? "Switch to 3D" : "3D needs WebGL, which this browser does not offer"} title={gl ? undefined : "3D needs WebGL, which this browser does not offer"} onClick={swap}>{mode === "3d" ? <Square /> : <Cube />}</Button>
-        </div>
-        <div className="pointer-events-none absolute bottom-3 left-3 max-w-[calc(100%-5rem)] space-y-1.5 text-xs text-muted-foreground">
-          <p className="flex items-center gap-2 text-foreground">{busy && <Spinner className="size-3" />}<span className="line-clamp-2">{hover ? <>{hover.name}<span className="text-muted-foreground"> · {shorten(hover.file)}:{hover.line} · calls {hover.calls}, called by {hover.callers}</span></> : view}</span></p>
-          <ul className="flex flex-wrap gap-x-3 gap-y-0.5 max-sm:hidden">
-            {modules.filter(([m]) => colour.current.has(m)).slice(0, 8).map(([m]) => <li key={m} className="flex max-w-56 items-center gap-1.5" title={m}><span className="size-2 shrink-0 rounded-full" style={{ background: (dark ? DARK : LIGHT)[colour.current.get(m)!] }} /><span className="truncate">{names.get(m)}</span></li>)}
-            {modules.length > 8 && <li className="flex items-center gap-1.5"><span className="size-2 rounded-full bg-neutral-500" />{modules.length - 8} more</li>}
-          </ul>
-          <p className="max-sm:hidden">{total && `${nodes.current.size} of ${total.functions.toLocaleString()} functions. `}Arrows point to what is called, +3 means three more calls. <span className="text-amber-700 dark:text-amber-600">Orange</span>: possible match. <span className="text-violet-600 dark:text-violet-400">Violet</span>: handed over or may run. Double-click to show the next calls.</p>
-        </div>
-      </div>
-      {panel && <Detail key={panel.id} repo={repo} panel={panel} close={() => { setPanel(null); chosen.current = null; light(null) }} go={(id) => void goTo(id, panel.id)} expand={(w) => void expand(panel.id, w)} trace={(n) => void trace(panel.id, n)} startPath={() => { setPicking(panel.id); pick.current = panel.id }} line={(l) => setPanel({ ...panel, line: l })} />}
-    </main>
-  )
-}
 
-function Finder({ repo, go }: { repo: string; go: (id: number) => void }) {
-  const [q, setQ] = useState("")
-  const [hits, setHits] = useState<GNode[] | null>(null)
-  const [on, setOn] = useState(0)
+  /** Arrow keys walk along the calls. */
+  const step = useCallback((k: string) => {
+    const v = past.current[now.current], all = [...nodes.current.values()].filter((n) => !n.rest && n.place === undefined), cur = v && v.focus !== null ? nodes.current.get(v.focus) : undefined
+    if (!all.length) return
+    if (!cur) return select(all[0].id)
+    const near = (list: VNode[]) => list.sort((a, b) => Math.abs(a.ty! - cur.ty!) - Math.abs(b.ty! - cur.ty!))[0]
+    const along = (out: boolean) => [...links.current.values()].filter((l) => !l.rest && l.from !== l.to && (out ? l.from : l.to) === cur.id).map((l) => nodes.current.get(out ? l.to : l.from)!)
+    const to = k === "ArrowRight" ? near(along(true)) : k === "ArrowLeft" ? near(along(false)) : all.filter((n) => (k === "ArrowDown" ? n.ty! > cur.ty! + 1 : n.ty! < cur.ty! - 1)).sort((a, b) => Math.hypot((a.tx! - cur.tx!) * 1.5, a.ty! - cur.ty!) - Math.hypot((b.tx! - cur.tx!) * 1.5, b.ty! - cur.ty!))[0]
+    if (to) select(to.id)
+    else if (k === "ArrowRight" && cur.more) void expand(cur.id, "out")
+    else if (k === "ArrowLeft") void expand(cur.id, "in")
+  }, [expand, select])
   useEffect(() => {
-    if (!q.trim()) return setHits(null)
-    const c = new AbortController()
-    const t = setTimeout(() => get<GNode[]>(at(repo, "graph/search", { q }), c.signal).then((h) => { setHits(h); setOn(0) }, () => {}), 120)
-    return () => { clearTimeout(t); c.abort() }
-  }, [q, repo])
-  const take = (n: GNode) => { setQ(""); setHits(null); go(n.id) }
-  return (
-    <div className="relative w-64 max-w-full" onBlur={(e) => { if (!e.currentTarget.contains(e.relatedTarget)) setHits(null) }}>
-      <InputGroup className="bg-background dark:bg-background">
-        <InputGroupAddon><Search /></InputGroupAddon>
-        <InputGroupInput type="search" id="find" role="combobox" aria-expanded={!!hits} aria-controls="found" aria-label="Find a function" placeholder="Find a function" value={q} onChange={(e) => setQ(e.target.value)}
-          onKeyDown={(e) => { if (!hits?.length) return; if (e.key === "ArrowDown") { e.preventDefault(); setOn((on + 1) % hits.length) } else if (e.key === "ArrowUp") { e.preventDefault(); setOn((on + hits.length - 1) % hits.length) } else if (e.key === "Enter") { e.preventDefault(); take(hits[on]) } else if (e.key === "Escape") setHits(null) }} />
-      </InputGroup>
-      {hits && (
-        <ul id="found" role="listbox" className="absolute z-20 mt-1 max-h-80 w-full min-w-72 overflow-y-auto rounded-md border bg-popover p-1 shadow-md">
-          {hits.map((h, i) => <li key={h.id} role="option" aria-selected={i === on}><button type="button" className={cn("w-full rounded px-2 py-1.5 text-left text-sm", i === on && "bg-accent")} onMouseEnter={() => setOn(i)} onClick={() => take(h)}><span className="block [overflow-wrap:anywhere]">{h.name}</span><span className="block truncate text-xs text-muted-foreground">{shorten(h.file)}:{h.line}</span></button></li>)}
-          {!hits.length && <li className="px-2 py-1.5 text-sm text-muted-foreground">No function matches.</li>}
-        </ul>
-      )}
-    </div>
-  )
-}
+    const press = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement, typing = t.matches?.("input, textarea, [contenteditable]")
+      if ((e.ctrlKey || e.metaKey) && e.key === "k") { e.preventDefault(); return input.current?.focus() }
+      if (typing || e.ctrlKey || e.metaKey || e.altKey || document.querySelector("[role=dialog],[role=alertdialog],[role=menu]")) return
+      const f = past.current[now.current]?.focus ?? null, n = f !== null ? nodes.current.get(f) : undefined
+      const run: Record<string, () => void> = {
+        "/": () => input.current?.focus(), Escape: () => (pick.current ? setPicking(null) : close()), "[": () => jump(now.current - 1), "]": () => jump(now.current + 1), Backspace: () => jump(now.current - 1),
+        o: () => void openPlace(""), s: () => void ask("starting points"), u: up, f: () => engine.current?.fit(), l: () => setFiles(true), "?": () => setKeys(true), "+": () => engine.current?.zoom(1.4), "=": () => engine.current?.zoom(1.4), "-": () => engine.current?.zoom(1 / 1.4),
+        e: () => { if (n) { if (n.more) void expand(n.id, "out"); else collapse(n.id) } }, c: () => { if (n) void expand(n.id, "in") },
+      }
+      if (e.key.startsWith("Arrow") && !t.closest?.("aside, pre, [role=tab]")) { e.preventDefault(); return step(e.key) }
+      if (run[e.key]) { e.preventDefault(); run[e.key]() }
+    }
+    window.addEventListener("keydown", press)
+    return () => window.removeEventListener("keydown", press)
+  }, [ask, close, collapse, expand, jump, openPlace, step, up])
 
-function Starts({ repo, count, go }: { repo: string; count?: number; go: (id: number, name: string) => void }) {
-  const [open, setOpen] = useState(false)
-  const [groups, setGroups] = useState<EntryGroup[] | null>(null)
-  const [q, setQ] = useState("")
-  useEffect(() => { if (open && !groups) get<EntryGroup[]>(at(repo, "graph/entries")).then(setGroups, () => setGroups([])) }, [open, groups, repo])
-  const words = q.trim().toLowerCase()
-  const rows = (groups ?? []).map((g) => ({ ...g, items: g.items.filter((i) => !words || (i.name + " " + g.module + " " + i.why).toLowerCase().includes(words)) })).filter((g) => g.items.length)
-  return (
-    <Popover open={open} onOpenChange={setOpen}>
-      <PopoverTrigger asChild><Button variant="outline" className="bg-background"><ListTree /> Starting points{count !== undefined && <span className="text-muted-foreground">{count.toLocaleString()}</span>}</Button></PopoverTrigger>
-      <PopoverContent align="start" className="w-88 max-w-[calc(100vw-1.5rem)] gap-0 p-0">
-        <div className="border-b p-2"><InputGroup><InputGroupAddon><Search /></InputGroupAddon><InputGroupInput type="search" aria-label="Filter starting points" placeholder="Filter" value={q} onChange={(e) => setQ(e.target.value)} /></InputGroup></div>
-        <div className="max-h-96 overflow-y-auto p-1">
-          {!groups && <div className="space-y-2 p-2"><Skeleton className="h-6" /><Skeleton className="h-6" /></div>}
-          {groups && !rows.length && <p className="p-2 text-sm text-muted-foreground">Nothing matches.</p>}
-          {rows.slice(0, 60).map((g) => (
-            <section key={g.module}>
-              <h3 className="truncate px-2 pt-2 pb-1 text-xs text-muted-foreground" title={g.module}>{shorten(g.module, 44)}</h3>
-              {g.items.slice(0, words ? 40 : 5).map((i) => <button key={i.id} type="button" className="w-full rounded px-2 py-1.5 text-left text-sm hover:bg-accent" onClick={() => { setOpen(false); go(i.id, i.name) }}><span className="block [overflow-wrap:anywhere]">{i.name}</span><span className="block text-xs text-muted-foreground">{i.why}</span></button>)}
-              {!words && g.total > 5 && <p className="px-2 py-1 text-xs text-muted-foreground">{g.total - 5} more: type to filter</p>}
-            </section>
-          ))}
-        </div>
-      </PopoverContent>
-    </Popover>
-  )
-}
+  const filter = (m: string) => {
+    const on = only === m ? null : m
+    setOnly(on)
+    if (on === null) return light(past.current[now.current])
+    const ids = new Set([...nodes.current.values()].filter((n) => !n.rest && group.current(n) === on).map((n) => n.id))
+    lit.current = { ids, keys: new Set([...links.current.values()].filter((l) => ids.has(l.from) && ids.has(l.to)).map(vkey)), focus: null }
+    engine.current?.restyle()
+  }
 
-function Detail({ repo, panel, close, go, expand, trace, startPath, line }: { repo: string; panel: Panel; close: () => void; go: (id: number) => void; expand: (way: "out" | "in") => void; trace: (name: string) => void; startPath: () => void; line: (l: number) => void }) {
-  const { data: d, error, retry } = useLoad((s) => get<FnDetail>(at(repo, `graph/node/${panel.id}`), s), [repo, panel.id])
+  // --- the page
+
+  const p = view?.panel, entry = p?.kind === "answer" ? answers.current[p.id] : undefined
+  const back = view?.answer !== undefined && p?.kind !== "answer" ? (() => { for (let i = now.current; i >= 0; i--) { const x = past.current[i].panel; if (x?.kind === "answer" && x.id === view.answer) return () => jump(i) } })() : undefined
+  const names = useMemo(() => labels(legend.map(([m]) => m)), [legend])
+  const bar = <AskBar repo={repo} input={input} busy={busy > 0} picking={picking?.name ?? null} cancel={() => setPicking(null)} ask={(q) => void ask(q)} go={(s) => (picking ? void ask(`${s.file}:${s.line}`) : void attempt(() => around(s.id!)))} />
+  const ghost = "bg-background"
   return (
-    <aside aria-label="Function" className="flex h-[52svh] shrink-0 flex-col border-t bg-background lg:h-auto lg:w-[30rem] lg:border-t-0 lg:border-l xl:w-[36rem]">
-      <header className="flex items-start gap-2 p-4 pb-2">
-        <div className="min-w-0 flex-1">
-          <h2 className="font-semibold [overflow-wrap:anywhere]">{d?.name ?? <Skeleton className="h-5 w-40" />}</h2>
-          {d && <p className="truncate font-mono text-xs text-muted-foreground" title={`${d.file}:${d.line}`}>{shorten(d.file, 52)}:{d.line}</p>}
+    <>
+      <header className="flex h-14 shrink-0 items-center gap-1.5 border-b px-3">
+        <SidebarTrigger />
+        <Button size="icon" variant="ghost" aria-label="Back" title="Back ( [ )" disabled={now.current < 1} onClick={() => jump(now.current - 1)}><ArrowLeft /></Button>
+        <Button size="icon" variant="ghost" aria-label="Forward" title="Forward ( ] )" disabled={now.current >= past.current.length - 1} onClick={() => jump(now.current + 1)}><ArrowRight /></Button>
+        <Trail repo={repo} past={past.current} now={now.current} jump={jump} />
+        <div className="ml-auto flex items-center gap-1.5">
+          <Button variant="outline" aria-label="Overview" title="The whole codebase ( o )" onClick={() => void openPlace("")}><MapIcon /><span className="max-md:hidden">Overview</span></Button>
+          <Button variant="outline" aria-label="Starting points" title="Where the code starts ( s )" className="max-sm:hidden" onClick={() => void ask("starting points")}><Play /><span className="max-xl:hidden">Starting points</span></Button>
+          <Popover open={files} onOpenChange={setFiles}>
+            <PopoverTrigger asChild><Button variant="outline" aria-label="Files" title="Files and folders ( l )"><FolderTree /><span className="max-md:hidden">Files</span></Button></PopoverTrigger>
+            <PopoverContent align="end" className="w-96 max-w-[calc(100vw-1.5rem)] gap-0 p-0"><Files repo={repo} here={view?.place || undefined} open={(x) => { setFiles(false); void openPlace(x) }} /></PopoverContent>
+          </Popover>
+          <Button size="icon" variant="ghost" className="max-sm:hidden" aria-label="Keyboard shortcuts" title="Keyboard shortcuts ( ? )" onClick={() => setKeys(true)}><Keyboard /></Button>
         </div>
-        <Button size="icon-sm" variant="ghost" aria-label="Close" onClick={close}><X /></Button>
       </header>
-      <div className="min-h-0 flex-1 space-y-5 overflow-y-auto p-4 pt-1">
-        {error ? <Problem title="Could not open this function" retry={retry}>{error.message}</Problem> : !d ? <Skeleton className="h-64" /> : (
-          <>
-            {(d.doc || d.entry) && <p className="text-sm">{d.entry && <Badge variant="secondary" className="mr-2">{d.entry}</Badge>}{d.doc}</p>}
-            <div className="flex flex-wrap gap-2">
-              <Button size="sm" onClick={() => trace(d.name)}><Waypoints /> Trace from here</Button>
-              <Button size="sm" variant="outline" onClick={startPath}><Route /> Path to</Button>
-              {d.callers > 0 && <Button size="sm" variant="outline" onClick={() => expand("in")}>Show callers</Button>}
-              {d.calls > 0 && <Button size="sm" variant="outline" onClick={() => expand("out")}>Show calls</Button>}
-            </div>
-            {panel.note && <p className="text-sm [overflow-wrap:anywhere]">{panel.note}{panel.line ? `, line ${panel.line}` : ""}.</p>}
-            {d.code !== null ? <CallCode code={d.code} path={d.file} start={d.line} calls={d.callees} mark={panel.line} onCall={go} /> : <Problem title="Source unavailable">{d.problem}</Problem>}
-            <Calls title="Calls" rows={d.callees} go={go} at={line} />
-            <Calls title="Called by" rows={d.from} go={go} />
-          </>
+      <main className="flex min-h-0 flex-1 flex-col overflow-hidden lg:flex-row">
+        <div className="@container relative min-h-0 min-w-0 flex-1 overflow-hidden" data-graph={mode}>
+          <div ref={box} className="absolute inset-0 touch-none" role="application" aria-label="Graph of the code. Arrow keys walk along the calls, / goes to the question bar." />
+          {error && <div className="absolute inset-0 grid place-items-center p-4"><div className="max-w-md"><Problem title="Could not load the graph" retry={() => { setError(null); load() }}>{error.message}</Problem></div></div>}
+          {!error && !view && <div className="absolute inset-0 grid place-items-center"><Spinner /></div>}
+          <div className="pointer-events-none absolute inset-x-0 top-0 flex items-start justify-between gap-4 px-4 pt-3 text-xs text-muted-foreground">
+            <p data-status className="line-clamp-2 max-w-[60ch] bg-background/80">{hover ? <><span className="text-foreground">{hover.label ?? hover.name}</span> · {hover.place !== undefined ? `${count(hover.functions!, "function")} in ${count(hover.files!, "file")}, ${count(hover.calls, "call")} out, ${hover.callers.toLocaleString()} in` : `${shorten(hover.file)}:${hover.line} · calls ${hover.calls}, called by ${hover.callers}`}</> : <>{view?.status}{view && phone() && small(view).length < view.nodes.length && `${view.status ? ". " : ""}Showing ${small(view).length} of ${view.nodes.length}`}</>}</p>
+            {legend.length > 1 && (
+              <ul className="pointer-events-auto flex max-w-[50%] flex-wrap justify-end gap-x-1 max-sm:hidden" aria-label="Colours. Click one to show only its functions.">
+                {legend.filter(([m]) => colour.current.has(m)).slice(0, 6).map(([m]) => <li key={m}><button type="button" aria-pressed={only === m} title={`Show only ${m}`} className={cn("flex max-w-44 items-center gap-1.5 rounded px-1.5 py-0.5 hover:bg-accent", only === m && "bg-accent text-foreground", only && only !== m && "opacity-50")} onClick={() => filter(m)}><span className="size-2 shrink-0 rounded-full" style={{ background: (dark ? DARK : LIGHT)[colour.current.get(m)!] }} /><span className="truncate">{names.get(m)}</span></button></li>)}
+                {legend.length > 6 && <li className="px-1.5 py-0.5">{legend.length - 6} more</li>}
+              </ul>
+            )}
+          </div>
+          <canvas ref={mini} data-mini aria-hidden className={cn("absolute left-3 h-20 w-36 cursor-crosshair touch-none rounded-md border bg-background/90", wide ? "bottom-18 @min-[56rem]:bottom-3" : "bottom-3 max-sm:hidden")} />
+          <div className={cn("absolute right-3 flex gap-1", wide ? "bottom-18 @min-[56rem]:bottom-3" : "bottom-3 max-sm:flex-col")}>
+            <Button size="icon" variant="outline" className={ghost} aria-label="Zoom in" title="Zoom in ( + )" onClick={() => engine.current?.zoom(1.4)}><Plus /></Button>
+            <Button size="icon" variant="outline" className={ghost} aria-label="Zoom out" title="Zoom out ( - )" onClick={() => engine.current?.zoom(1 / 1.4)}><Minus /></Button>
+            <Button size="icon" variant="outline" className={ghost} aria-label="Fit to screen" title="Fit to screen ( f )" onClick={() => engine.current?.fit()}><Maximize /></Button>
+            <Button size="icon" variant="outline" className={cn(ghost, "max-sm:hidden")} disabled={!gl} aria-label={mode === "3d" ? "Switch to 2D" : gl ? "Switch to 3D" : "3D needs WebGL, which this browser does not offer"} title={mode === "3d" ? "Switch to 2D" : gl ? "Switch to 3D" : "3D needs WebGL, which this browser does not offer"} onClick={swap}>{mode === "3d" ? <Square /> : <Cube />}</Button>
+          </div>
+          {wide && <div className="absolute bottom-3 left-1/2 w-[min(36rem,calc(100%-1.5rem))] -translate-x-1/2">{bar}</div>}
+        </div>
+        {p && (
+          <aside key={p.kind === "function" ? "f" + p.id : p.kind === "answer" ? "a" + p.id : p.path + p.start} aria-label={p.kind === "function" ? "Function" : p.kind === "answer" ? "Answer" : "Code"} className={cn("flex h-[46svh] shrink-0 flex-col border-t bg-background lg:h-auto lg:border-t-0 lg:border-l", p.kind === "answer" ? "lg:w-[25rem]" : "lg:w-[30rem] xl:w-[34rem]")}>
+            {p.kind === "function" ? <FunctionPanel repo={repo} panel={p} close={close} back={back} go={(id) => goTo(id, undefined, p.id)} ask={(q) => void ask(q)} show={(w) => void expand(p.id, w)} startPath={() => { const n = nodes.current.get(p.id)!; setPicking({ id: p.id, name: n.name }); input.current?.focus() }} line={(l) => amend({ panel: { ...p, line: l } })} />
+              : p.kind === "lines" ? <LinesPanel repo={repo} path={p.path} start={p.start} end={p.end} close={close} back={back} />
+              : entry && <AnswerPanel e={entry} close={close} ask={(q, m) => void ask(q, m)} go={(id, l) => goTo(id, l)} lines={openLines} stop={() => stop.current?.abort()} />}
+          </aside>
         )}
-      </div>
-    </aside>
+        {!wide && <div className="border-t p-2">{bar}</div>}
+      </main>
+      <Keys open={keys} set={setKeys} />
+    </>
   )
 }
 
-function Calls({ title, rows, go, at: show }: { title: string; rows: Call[]; go: (id: number) => void; at?: (line: number) => void }) {
+/** The steps taken so far. Any of them can be returned to. */
+function Trail({ repo, past, now, jump }: { repo: string; past: View[]; now: number; jump: (i: number) => void }) {
+  const steps = past.slice(0, now + 1).map((v, i) => [v, i] as const).filter(([v], i) => !v.minor || i === 0)
+  const show = steps.slice(-3), hidden = steps.slice(0, -3)
   return (
-    <section className="space-y-1.5">
-      <h3 className="text-sm font-medium">{title} <span className="text-muted-foreground">{rows.length}</span></h3>
-      {!rows.length && <p className="text-sm text-muted-foreground">{title === "Calls" ? "Nothing in this codebase." : "Nothing found in this codebase."}</p>}
-      <ul className="space-y-1.5">
-        {rows.map((r) => (
-          <li key={r.id} className="text-sm">
-            <span className="flex flex-wrap items-baseline gap-x-2">
-              <button type="button" className="text-left underline-offset-4 [overflow-wrap:anywhere] hover:underline" onClick={() => go(r.id)}>{r.name}</button>
-              {r.kind === "callback" && <span className="text-xs text-muted-foreground">handed over</span>}
-              {r.kind === "implementation" && <span className="text-xs text-muted-foreground">implementation</span>}
-              {r.guess && <Badge variant="outline">possible match</Badge>}
-              {r.test && <Badge variant="secondary">test</Badge>}
-            </span>
-            <span className="text-xs text-muted-foreground">{show && r.kind !== "implementation" ? r.lines.slice(0, 6).map((l, i) => <button key={l} type="button" className="hover:text-foreground hover:underline" onClick={() => show(l)}>{i ? `, ${l}` : `line ${l}`}</button>) : <span title={r.file}>{shorten(r.file)}:{r.lines[0] ?? r.line}</span>}</span>
-          </li>
+    <Breadcrumb aria-label="Steps taken" className="min-w-0">
+      <BreadcrumbList className="flex-nowrap gap-1 sm:gap-1.5">
+        <BreadcrumbItem className="max-lg:hidden"><span className="max-w-40 truncate font-medium text-foreground">{repo}</span></BreadcrumbItem>
+        {hidden.length > 0 && <><BreadcrumbSeparator className="max-lg:hidden" /><BreadcrumbItem className="max-sm:hidden"><DropdownMenu><DropdownMenuTrigger aria-label="Earlier steps"><BreadcrumbEllipsis className="size-5" /></DropdownMenuTrigger><DropdownMenuContent align="start" className="max-h-80 w-72">{hidden.map(([v, i]) => <DropdownMenuItem key={i} onSelect={() => jump(i)}><span className="truncate">{v.title}</span></DropdownMenuItem>)}</DropdownMenuContent></DropdownMenu></BreadcrumbItem></>}
+        {show.map(([v, i], k) => (
+          <Fragment key={i}>
+            <BreadcrumbSeparator className={cn(k === 0 && !hidden.length && "max-lg:hidden", k < show.length - 1 && "max-sm:hidden", k === show.length - 1 && "max-sm:hidden")} />
+            <BreadcrumbItem className={cn("min-w-0", k < show.length - 1 && "max-md:hidden")}><button type="button" aria-current={k === show.length - 1 ? "page" : undefined} title={v.title} className={cn("max-w-44 truncate rounded px-1 py-0.5 hover:bg-accent", k === show.length - 1 && "max-w-64 text-foreground")} onClick={() => jump(i)}>{v.title}</button></BreadcrumbItem>
+          </Fragment>
         ))}
-      </ul>
-    </section>
+      </BreadcrumbList>
+    </Breadcrumb>
   )
 }
+
+const KEYS: [string, string][] = [["/", "Find or ask"], ["[  ]", "Back, forward"], ["← →", "Go to a caller, to a call"], ["↑ ↓", "Go to the function above, below"], ["e", "Show or hide the calls of the selected function"], ["c", "Show its callers"], ["o", "Overview"], ["u", "One level up"], ["s", "Starting points"], ["l", "Files"], ["f", "Fit to screen"], ["+ −", "Zoom"], ["Esc", "Close the panel"]]
+const Keys = ({ open, set }: { open: boolean; set: (o: boolean) => void }) => (
+  <Dialog open={open} onOpenChange={set}>
+    <DialogContent className="sm:max-w-md">
+      <DialogHeader><DialogTitle>Getting around</DialogTitle><DialogDescription>Click a function to read it. + shows its hidden calls, − hides them. Zoom far out for the overview, far into a part to open it.</DialogDescription></DialogHeader>
+      <dl className="grid grid-cols-[auto_1fr] items-baseline gap-x-4 gap-y-2 text-sm">{KEYS.map(([k, v]) => <Fragment key={k}><dt><kbd className="rounded border bg-muted px-1.5 py-0.5 font-mono text-xs whitespace-nowrap">{k}</kbd></dt><dd>{v}</dd></Fragment>)}</dl>
+      <p className="text-xs text-muted-foreground">Orange lines were matched by name only, so they are possible calls. Violet lines are functions handed over, or reached through an interface.</p>
+    </DialogContent>
+  </Dialog>
+)
