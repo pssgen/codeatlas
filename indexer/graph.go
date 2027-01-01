@@ -78,6 +78,9 @@ func writeGraph(path string, ix *Index) error {
 	for _, e := range ix.Edges {
 		k := kinds[e.Type]
 		a, ok1 := node[e.From]
+		if !ok1 { // `const app = create()` runs with the file's top-level code
+			a, ok1 = node[e.From[:strings.Index(e.From, "#")+1]]
+		}
 		b, ok2 := node[e.To]
 		if e.Type == "IMPORTS" || e.Type == "DEPENDS_ON" {
 			a, ok := file[pathOf(e.From)]

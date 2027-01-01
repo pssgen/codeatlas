@@ -55,14 +55,15 @@ export default function GraphPage({ repo }: { repo: string }) {
     const palette = dark ? DARK : LIGHT, grey = dark ? "#8b8f94" : "#767b80", bg = dark ? "#0a0a0a" : "#ffffff"
     const dimNode = dark ? "#2a2d30" : "#dfe2e5", dimLink = dark ? "#1d1f21" : "#eceef0"
     return {
-      background: bg, text: dark ? "#f4f4f5" : "#18181b", halo: bg,
+      background: bg, text: dark ? "#f4f4f5" : "#18181b", faint: dark ? "#9ca3af" : "#6b7280",
       node: (n: VNode) => {
         if (lit.current.ids.size && !lit.current.ids.has(n.id)) return dimNode
         return palette[colour.current.get(n.module) ?? 99] ?? grey
       },
       link: (l: VLink) => {
         if (lit.current.keys.size || lit.current.ids.size) { if (!lit.current.keys.has(key(l))) return dimLink; if (l.from === lit.current.focus) return dark ? "#56b4e9" : "#0072b2"; if (l.to === lit.current.focus) return dark ? "#2fbf8f" : "#00795a" }
-        return l.guess ? (dark ? "#b5651d" : "#c9772b") : l.kind === "call" ? (dark ? "#8a8f96" : "#8b9097") : dark ? "#7c6bb0" : "#9a86d6"
+        if (l.side) return l.guess ? (dark ? "#4f3319" : "#ecd3bb") : dark ? "#33373c" : "#d3d7db"
+        return l.guess ? (dark ? "#c87425" : "#c9772b") : l.kind === "call" ? (dark ? "#9da3ab" : "#7d838a") : dark ? "#8f7cc9" : "#8a74cc"
       },
     }
   }, [dark])
@@ -84,8 +85,7 @@ export default function GraphPage({ repo }: { repo: string }) {
     for (const n of part.nodes) {
       const old = N.get(n.id)
       if (old) { old.added = t; continue }
-      const spread = () => (Math.random() - 0.5) * 30
-      N.set(n.id, { ...n, added: t, ...(from?.x !== undefined && { x: from.x + spread(), y: from.y! + spread(), z: (from.z ?? 0) + spread() }) })
+      N.set(n.id, { ...n, added: t, ...(from?.x !== undefined && { x: from.x, y: from.y, z: from.z ?? 0 }) })
     }
     for (const l of part.links) if (N.has(l.source) && N.has(l.target)) { const v = { ...l, from: l.source, to: l.target }; if (!L.has(key(v))) L.set(key(v), v) }
     const over = N.size - CAP[mode]
@@ -107,20 +107,24 @@ export default function GraphPage({ repo }: { repo: string }) {
     const short = labels(top.map(([m]) => m)), files = labels([...new Set([...N.values()].map((n) => n.file))])
     const within = new Set<string>(), twice = new Set<string>()
     for (const n of N.values()) { const k = n.name + "|" + n.module; if (within.has(k)) twice.add(k); within.add(k) }
-    for (const n of N.values()) n.label = same.get(n.name)! > 1 ? `${n.name} (${twice.has(n.name + "|" + n.module) ? files.get(n.file) : short.get(n.module)})` : undefined
-    engine.current?.set([...N.values()], [...L.values()], how === "replace")
+    for (const n of N.values()) n.label = same.get(n.name)! > 1 ? `${n.name} (${twice.has(n.name + "|" + n.module) ? files.get(n.file) : short.get(n.module)!.replace(/^\((.*)\)$/, "$1")})` : undefined
+    engine.current?.set([...N.values()], [...L.values()])
+    engine.current?.frame(near === undefined ? undefined : [near, ...part.nodes.map((n) => n.id)])
   }, [mode])
 
   const attempt = useCallback(async (f: () => Promise<void>) => { setBusy(true); try { await f() } catch (e) { toast.error((e as Error).message) } setBusy(false) }, [])
 
-  const select = useCallback((id: number, line?: number, note?: string) => { chosen.current = id; setPanel({ id, line, note }); light(id) }, [light])
+  const select = useCallback((id: number, line?: number, note?: string) => {
+    chosen.current = id; setPanel({ id, line, note }); light(id)
+    // after the panel has taken its space
+    setTimeout(() => engine.current?.frame([...lit.current.ids]), 60)
+  }, [light])
 
   /** Bring a function into view, adding it and its links when it is not on screen. */
   const goTo = useCallback((id: number, near?: number) => attempt(async () => {
     if (!nodes.current.has(id)) show(await get<GraphPart>(at(repo, `graph/trace`, { id, cap: 12 })), "add", near)
     if (near !== undefined) { const e = await post<GraphPart>(at(repo, "graph/expand"), { id, way: "out", have: [...nodes.current.keys()] }); show({ nodes: e.nodes.filter((n) => nodes.current.has(n.id)), links: e.links }, "add") }
     select(id)
-    setTimeout(() => { const n = nodes.current.get(id); if (n) engine.current?.focus(n) }, near === undefined ? 900 : 350)
   }), [attempt, repo, select, show])
 
   const expand = useCallback((id: number, way: "out" | "in") => attempt(async () => {
@@ -143,17 +147,17 @@ export default function GraphPage({ repo }: { repo: string }) {
   }), [attempt, repo, show, light])
 
   const trace = useCallback((id: number, name: string) => attempt(async () => {
-    const r = await get<GraphPart & { cut: boolean }>(at(repo, "graph/trace", { id, cap: 80 }))
+    const r = await get<GraphPart & { cut: boolean }>(at(repo, "graph/trace", { id, cap: window.innerWidth < 640 ? 18 : 40 }))
+    setPanel(null); chosen.current = null; light(null) // the whole width, with everything lit
     show(r, "replace")
-    setView(`Everything ${name} sets in motion${r.cut ? ", nearest first" : ""}`)
-    select(id)
-  }), [attempt, repo, select, show])
+    setView(`Everything ${name} sets in motion${r.cut ? ", nearest first. +3 means three more calls" : ""}`)
+  }), [attempt, repo, show, light])
 
   const reset = useCallback(async () => {
     setBusy(true); setError(null); setPanel(null); setPicking(null); pick.current = null; chosen.current = null
     lit.current = { ids: new Set(), keys: new Set(), focus: null }
     try {
-      const s = await get<GraphStart>(at(repo, "graph", { cap: 120 }))
+      const s = await get<GraphStart>(at(repo, "graph", window.innerWidth < 640 ? { starts: 4, cap: 18 } : { starts: 7, cap: 42 }))
       setTotal(s.total); setView("Starting points and what they call")
       show(s, "replace")
     } catch (e) { setError(e as ApiError) }
@@ -178,8 +182,11 @@ export default function GraphPage({ repo }: { repo: string }) {
       if (dead) return e.destroy()
       made = engine.current = e
       if (nodes.current.size) {
-        for (const n of nodes.current.values()) { delete n.fx; delete n.fy; delete n.fz; if (mode === "2d") delete n.z }
-        e.set([...nodes.current.values()], [...links.current.values()].map((l) => ({ ...l, source: l.from, target: l.to })), true)
+        for (const n of nodes.current.values()) { delete n.x; delete n.y; delete n.z; delete n.fx; delete n.fy; delete n.fz; delete n.moved }
+        const fresh = [...links.current.values()].map((l) => ({ ...l, source: l.from, target: l.to }))
+        links.current = new Map(fresh.map((l) => [key(l), l]))
+        e.set([...nodes.current.values()], fresh)
+        e.frame(chosen.current === null ? undefined : [...lit.current.ids])
       }
     }, (e) => { console.error(e); if (!dead && mode === "3d") { toast("3D could not start here, so this is the 2D view."); setMode("2d") } })
     return () => { dead = true; clearTimeout(later); engine.current = null; made?.destroy() }
@@ -225,7 +232,7 @@ export default function GraphPage({ repo }: { repo: string }) {
             {modules.filter(([m]) => colour.current.has(m)).slice(0, 8).map(([m]) => <li key={m} className="flex max-w-56 items-center gap-1.5" title={m}><span className="size-2 shrink-0 rounded-full" style={{ background: (dark ? DARK : LIGHT)[colour.current.get(m)!] }} /><span className="truncate">{names.get(m)}</span></li>)}
             {modules.length > 8 && <li className="flex items-center gap-1.5"><span className="size-2 rounded-full bg-neutral-500" />{modules.length - 8} more</li>}
           </ul>
-          <p className="max-sm:hidden">{total && `${nodes.current.size} of ${total.functions.toLocaleString()} functions. `}Arrows point to what is called. <span className="text-amber-700 dark:text-amber-600">Orange</span>: possible match. <span className="text-violet-600 dark:text-violet-400">Violet</span>: handed over or may run. Double-click to show the next calls.</p>
+          <p className="max-sm:hidden">{total && `${nodes.current.size} of ${total.functions.toLocaleString()} functions. `}Arrows point to what is called, +3 means three more calls. <span className="text-amber-700 dark:text-amber-600">Orange</span>: possible match. <span className="text-violet-600 dark:text-violet-400">Violet</span>: handed over or may run. Double-click to show the next calls.</p>
         </div>
       </div>
       {panel && <Detail key={panel.id} repo={repo} panel={panel} close={() => { setPanel(null); chosen.current = null; light(null) }} go={(id) => void goTo(id, panel.id)} expand={(w) => void expand(panel.id, w)} trace={(n) => void trace(panel.id, n)} startPath={() => { setPicking(panel.id); pick.current = panel.id }} line={(l) => setPanel({ ...panel, line: l })} />}

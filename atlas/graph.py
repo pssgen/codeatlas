@@ -4,6 +4,7 @@ Nodes are functions and methods, plus the top-level code of files that do someth
 constructor. Links: call, callback (a function handed over, for example to a router) and implementation (an interface method may run it)."""
 import heapq
 import json
+import math
 import os
 import re
 import subprocess
@@ -95,6 +96,7 @@ class CallGraph:
         for m, p in owner.items():
             if N[m][2] in FUNCS and N[p][2] in FUNCS and m not in reached:
                 links[p, m] = ["callback", 1.0, [N[m][4]]]
+        self.owner = owner
         self.links = links
         self.out, self.inn = defaultdict(list), defaultdict(list)
         for (a, b), (kind, conf, lines) in links.items():
@@ -121,35 +123,45 @@ class CallGraph:
         self.module = [comp.get(f[0]) or ("tests" if f[3] else "/".join(f[0].split("/")[:2]) if "/" in f[0] else "(root)") for f in self.F]
 
     def _entries(self):
+        """Where the code starts, best first. For a library that is its public surface, which shows in what its tests and examples call."""
         N, F = self.N, self.F
-        self.entry = {}
+        self.entry, self.score = {}, {}
         for i, n in enumerate(N):
             if self.test[i] or self.side[n[3]]:
                 continue
-            why, rank = None, 9
+            why, base = None, 0
             dec = n[9] or []
+            inner = N[self.owner[i]][2] in FUNCS if i in self.owner else False
+            callers = [a for a in self.inn[i] if a != i and not self.test[a] and not self.side[N[a][3]]]
+            users = len({N[a][3] for a in self.inn[i] if self.test[a] or self.side[N[a][3]]})  # test and example files that use it
+            quiet = n[1].startswith("_") or any(re.match(r"(functools\.)?(cached_)?property\b|\w+\.(setter|getter)|overload|abstractmethod", d) for d in dec)
             if n[1] == "main" and n[2] in FUNCS and (F[n[3]][1] != "go" or n[0] == "main"):
-                why, rank = "main function", 0
+                why, base = "main function", 70
             elif n[2] == "file":
                 if "__main__" in dec and self.out[i]:
-                    why, rank = "run as a script", 1
+                    why, base = "run as a script", 45
+                elif self.out[i] and F[n[3]][0].split("/")[-1].split(".")[0].lower() in ("index", "main", "app", "server", "cli", "__main__", "program") and F[n[3]][1] != "go":
+                    why, base = "runs when loaded", 50 - 6 * F[n[3]][0].count("/")
             elif d := next((d for d in dec if ROUTE.search(d)), None):
-                name = re.search(r"(?:^|\.)(\w+)\(?", d)
-                kind = next((w for w in ("tool", "command", "route", "resource", "prompt", "group") if re.search(rf"(^|\.){w}\b", d)), None)
-                why, rank = {"tool": "tool handler", "command": "CLI command", "group": "CLI command", "route": "route handler"}.get(kind, "route handler" if kind is None and name else f"{kind} handler"), 2
-            elif n[2] in FUNCS:
-                callers = [a for a in self.inn[i] if not self.test[a]]
-                if not callers:
-                    if n[7] and self.out[i] and not n[1].startswith("_"):
-                        why, rank = "exported, nothing here calls it", 4
-                elif all(self.links[a, i][0] == "callback" for a in callers):
-                    why, rank = "handed over as a callback", 3
+                kind = next((w for w in ("tool", "command", "route", "resource", "prompt", "group") if re.search(rf"(^|\.){w}\b", d)), "route")
+                why, base = {"tool": "tool handler", "command": "CLI command", "group": "CLI command", "route": "route handler"}.get(kind, f"{kind} handler"), 50
+            elif n[2] in FUNCS and not quiet and not inner:
+                if not callers and n[7] and self.out[i]:
+                    why, base = "public, nothing here calls it", 15
+                elif callers and all(self.links[a, i][0] == "callback" for a in callers):
+                    why, base = "handed over as a callback", 12
+                elif n[7] and users >= 3 and len(self.out[i]) > 1:
+                    why, base = "public, used by tests or examples", 18
             if why:
-                self.entry[i] = (rank, why)
+                hidden = F[n[3]][0].split("/")[-1].split(".")[0].lower().strip("_") in ("testing", "utils", "util", "helpers", "compat") or any(p.startswith("_") and p != "__init__.py" and p != "__main__.py" for p in F[n[3]][0].split("/"))
+                self.entry[i] = why
+                self.score[i] = base - (12 if inner else 0) - (10 if hidden else 0) + min(30, 7 * math.log2(1 + users)) + min(6, 2 * len(callers) ** 0.5)
         if not self.entry:  # for example, a codebase that is all tests or examples
             top = heapq.nlargest(20, (i for i in range(len(N)) if self.out[i]), key=lambda i: len(self.out[i]))
-            self.entry = {i: (5, "calls the most") for i in top}
+            self.entry, self.score = {i: "calls the most" for i in top}, {i: len(self.out[i]) for i in top}
         self.reach = {i: self._reach(i) for i in self.entry}
+        for i, r in self.reach.items():
+            self.score[i] += min(24, 4 * math.log2(1 + r)) - (25 if not r else 0)
 
     def _reach(self, i, cap=200):
         seen, todo = {i}, deque([(i, 0)])
@@ -174,7 +186,7 @@ class CallGraph:
         if self.test[i]:
             d["test"] = True
         if i in self.entry:
-            d["entry"] = self.entry[i][1]
+            d["entry"] = self.entry[i]
         return d
 
     def link(self, a, b):
@@ -191,35 +203,42 @@ class CallGraph:
         return {"nodes": [self.node(i) for i in ids], "links": [self.link(a, b) for a in ids for b in self.out[a] if b in have and a != b]}
 
     def order(self):
-        return sorted(self.entry, key=lambda i: (self.entry[i][0] >= 4, -min(self.reach[i], 60), self.entry[i][0], i))
+        return sorted(self.entry, key=lambda i: (-self.score[i], i))
 
-    def start(self, cap=120):
-        """Starting points and what they call, step by step, until `cap` nodes. Richest first; each gets a fair share."""
-        chosen, share = [], max(12, cap // 5)
-        seen = set()
-        for e in self.order():
-            if len(seen) >= cap - 3:
-                break
-            if e in seen:
-                continue
-            got, todo = {e}, deque([(e, 0)])
-            while todo and len(got) < share and len(seen | got) < cap:
-                a, d = todo.popleft()
-                for b in self.out[a][:12] if d < 3 else []:
-                    if b not in got and not self.test[b] and len(got) < share and len(seen | got) < cap:
-                        got.add(b)
-                        todo.append((b, d + 1))
-            if len(got) < 2 and chosen:
-                continue
-            chosen += [i for i in got if i not in seen]
-            seen |= got
+    def start(self, starts=7, cap=42):
+        """A first view that can be read at a glance: a few starting points from different places, each with its main direct calls."""
+        order, picked, per = self.order(), [], defaultdict(int)
+        modules = len({self.module[self.N[i][3]] for i in order[:60]})
+        for limit in (max(1, round(starts / max(modules, 1))) + 1, starts):
+            for e in order:
+                m, kind = self.module[self.N[e][3]], self.entry[e]
+                if set(self.out[e]) & set(picked) or any(e in self.out[p] for p in picked):  # part of a better starting point
+                    continue
+                if len(picked) < starts and e not in picked and self.out[e] and per[m] < limit and not (self.owner.get(e) is not None and per[self.owner[e], "class"] >= 2):
+                    picked.append(e)
+                    per[m] += 1
+                    per[self.owner.get(e), "class"] += 1
+        each = min(6, max(3, (cap - len(picked)) // max(1, len(picked))))
+        seen, chosen = set(picked), list(picked)
+        for e in picked:
+            # the calls that lead furthest say most about what it does; they are shown in the order they are made
+            own = [b for b in self.out[e] if b != e and not self.test[b]]
+            new = sorted((b for b in own if b not in seen), key=lambda b: (-min(len(self.out[b]), 6), own.index(b)))[:each]
+            edge, steps = list(new), 0
+            while len(own) == 1 and len(new) < 3 and edge and steps < 3:  # a thin wrapper such as main -> run: show what is behind it
+                edge = list(dict.fromkeys(c for b in edge for c in self.out[b] if c not in seen and c not in new and not self.test[c]))[:each + 1 - len(new)]
+                new += edge
+                steps += 1
+            new = new[:max(0, cap - len(seen))]
+            seen |= set(new)
+            chosen += new
         funcs = sum(n[2] in FUNCS for n in self.N)
         return {**self.sub(chosen), "total": {"functions": funcs, "links": len(self.links), "entries": len(self.entry)}}
 
     def entries(self):
         by = defaultdict(list)
         for i in self.order():
-            by[self.module[self.N[i][3]]].append({"id": i, "name": self.name(i), "why": self.entry[i][1], "reach": self.reach[i]})
+            by[self.module[self.N[i][3]]].append({"id": i, "name": self.name(i), "why": self.entry[i], "reach": self.reach[i]})
         return [{"module": m, "items": v[:40], "total": len(v)} for m, v in sorted(by.items(), key=lambda x: -max(e["reach"] for e in x[1]))]
 
     def at(self, path, line):

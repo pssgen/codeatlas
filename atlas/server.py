@@ -222,8 +222,8 @@ def delete_key(provider: str):
 # --- exploring one codebase
 
 @app.get("/api/codebases/{repo}/graph")
-def graph_start(repo: str, cap: int = 120):
-    return graph.load(repo).start(min(max(cap, 20), 600))
+def graph_start(repo: str, starts: int = 7, cap: int = 42):
+    return graph.load(repo).start(min(max(starts, 1), 40), min(max(cap, 8), 600))
 
 
 @app.get("/api/codebases/{repo}/graph/entries")

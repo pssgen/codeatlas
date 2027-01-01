@@ -35,7 +35,7 @@ def test_known_calls_point_the_right_way(g):
 
 
 def test_entry_points(g):
-    why = {(g.name(i), g.F[g.N[i][3]][0]): w for i, (_, w) in g.entry.items()}
+    why = {(g.name(i), g.F[g.N[i][3]][0]): w for i, w in g.entry.items()}
     assert why["main", "app/main.py"] == why["main", "svc/main.go"] == "main function"
     assert why["main.py (top level)", "app/main.py"] == "run as a script"
     assert not any("test" in f for _, f in why)
@@ -49,7 +49,7 @@ def test_start_trace_expand_and_path(g):
     s = g.start()
     ids = {n["id"] for n in s["nodes"]}
     assert one(g, "main", "app/main.py") in ids and all(l["source"] in ids and l["target"] in ids for l in s["links"])
-    assert len(g.start(20)["nodes"]) <= 20
+    assert len(g.start(3, 8)["nodes"]) <= 8
     main, flush = one(g, "main", "svc/main.go"), one(g, "disk.flush")
     t = {g.name(n["id"]) for n in g.trace(main)["nodes"]}
     assert {"main", "New", "Mem.Put", "Keeper.Put", "disk.flush"} == t
@@ -81,3 +81,43 @@ def test_inner_functions_hang_off_the_function_that_creates_them(tmp_path):
     subprocess.run([str(graph.INDEXER), "-repo", "x", "-graph", str(out), str(tmp_path)], check=True, capture_output=True)
     g = graph.CallGraph(json.loads(out.read_text("utf8")))
     assert [g.name(i) for i in g.path(one(g, "A.wrap"), one(g, "A.parse"))["path"]] == ["A.wrap", "A.wrap.json", "A.parse"]
+
+
+def test_library_opens_on_its_public_functions(tmp_path):
+    """What tests use ranks above helpers; inner functions, properties and callers of a better start are left out."""
+    (tmp_path / "lib.py").write_text("""class Command:
+    def main(self):
+        return self.parse() or self.show()
+
+    def parse(self):
+        pass
+
+    def show(self):
+        pass
+
+    @property
+    def eta(self):
+        return self.parse()
+
+
+def option():
+    def decorator():
+        return Command()
+    return decorator
+
+
+def run_for_tests():
+    Command().main()
+
+
+APP = option()
+""")
+    (tmp_path / "test_lib.py").write_text("from lib import Command\n\n\ndef test_a():\n    Command().main()\n")
+    out = tmp_path / "g.json"
+    subprocess.run([str(graph.INDEXER), "-repo", "x", "-graph", str(out), str(tmp_path)], check=True, capture_output=True)
+    g = graph.CallGraph(json.loads(out.read_text("utf8")))
+    assert g.name(g.order()[0]) == "Command.main"
+    assert not {"Command.eta", "option.decorator"} & {g.name(i) for i in g.entry}
+    shown = {n["name"] for n in g.start()["nodes"]}
+    assert {"Command.main", "Command.parse", "Command.show"} <= shown and "run_for_tests" not in shown
+    assert one(g, "option") in g.out[one(g, "lib.py (top level)")]  # a call made by a top-level assignment

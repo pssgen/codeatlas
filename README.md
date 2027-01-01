@@ -76,7 +76,7 @@ flowchart LR
 ```
 
 - **Indexer** (`indexer/`, Go) resolves each call through scopes, imports, re-exports, inheritance and locally inferred types, not by matching names. The few calls matched by name only are marked as possible matches.
-- **Call graph** (`atlas/graph.py`) is read straight from the indexer's output, so it is on screen before the database is filled. Starting points are main functions, scripts, commands, routes, tool handlers, callbacks and exported functions that nothing else calls.
+- **Call graph** (`atlas/graph.py`) is read straight from the indexer's output, so it is on screen before the database is filled. Starting points are main functions, scripts, commands, routes, tool handlers, callbacks and public functions. For a library, those its tests and examples use most come first.
 - **Architecture** (`atlas/arch.py`) groups files into parts, orders them into layers and ranks symbols by how much of the code relies on them.
 - **Retrieval** (`atlas/retrieve.py`) works on whole functions and classes, not text chunks.
 - **Agent** (`atlas/agent.py`) starts from lookups chosen for the question. Hosted models can then use nine read-only tools; local models get one short, focused prompt.
@@ -121,7 +121,7 @@ Measured on a laptop without a working graphics card, from pasting the URL to th
 | ky | 1,427 | 3 s | under 10 s |
 | awslabs/mcp | 36,828 | 40 s, of which about 25 s is the download | 78 s |
 
-Turning the 3D graph runs at 34 to 47 frames per second with 120 functions shown. At most 220 are shown at once in 3D and 450 in 2D; older ones are hidden when you go further. `node tests/graph.mjs <out-dir> <git-url>` repeats the measurement.
+The graph opens on up to seven starting points and their main calls, read from left to right. Turning it in 3D runs at 38 to 45 frames per second. At most 220 are shown at once in 3D and 450 in 2D; older ones are hidden when you go further. `node tests/graph.mjs <out-dir> <git-url>` repeats the measurement.
 
 Search by meaning is prepared afterwards at the lowest priority, for the 3,000 most used symbols.
 
@@ -147,5 +147,6 @@ The server listens on this computer only, has no login, and rejects requests fro
 ```bash
 bash test.sh           # Go and Python; needs Neo4j
 node tests/ui.mjs      # the real app in headless Chrome; needs `atlas serve`
+node tests/look.mjs shots flask       # the opening view: every name readable, nothing cut, 3D and 2D, desktop and phone
 node tests/graph.mjs shots https://github.com/theskumar/python-dotenv tests/calls/python-dotenv.json
 ```
