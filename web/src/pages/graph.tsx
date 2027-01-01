@@ -151,7 +151,9 @@ export default function GraphPage({ repo }: { repo: string }) {
 
   // --- steps: every one can be undone with Back, in the page or in the browser
 
+  const turn = useRef(0)
   const open = useCallback((v: View, how: "push" | "replace" = "push") => {
+    turn.current++
     setError(null); setPicking(null)
     const first = now.current < 0
     if (how === "push" && !first) { past.current = [...past.current.slice(0, now.current + 1), v]; now.current++ } else if (first) { past.current = [v]; now.current = 0 } else past.current[now.current] = v
@@ -163,16 +165,23 @@ export default function GraphPage({ repo }: { repo: string }) {
   const jump = useCallback((i: number) => {
     const v = past.current[i], by = i - now.current
     if (!v || !by) return
-    now.current = i; setPicking(null); paint(v); redraw() // at once; the address follows
+    turn.current++; now.current = i; setPicking(null); paint(v); redraw() // at once; the address follows
     navigate(by)
   }, [navigate, paint])
 
-  const attempt = useCallback(async (f: () => Promise<void>) => { setBusy((b) => b + 1); try { await f() } catch (e) { if (now.current < 0) setError(e as ApiError); else toast.error((e as Error).message) } setBusy((b) => b - 1) }, [])
+  /** Loads something. The newest step wins: `late` says that something else was asked, clicked or gone back to since. */
+  const attempt = useCallback(async (f: (late: () => boolean) => Promise<void>) => {
+    const mine = ++turn.current, late = () => mine !== turn.current
+    setBusy((b) => b + 1)
+    try { await f(late) } catch (e) { if (!late()) { if (now.current < 0) setError(e as ApiError); else toast.error((e as Error).message) } }
+    setBusy((b) => b - 1)
+  }, [])
   /** The current picture, to stay in the background of the next. */
   const behind = () => { const v = past.current[now.current]; return v && v.nodes.length ? { nodes: v.nodes.slice(0, 70), links: v.links } : undefined }
 
-  const openPlace = useCallback((place: string) => attempt(async () => {
+  const openPlace = useCallback((place: string) => attempt(async (late) => {
     const r = await get<Place>(at(repo, "graph/place", { path: place, room: phone() ? 12 : 26 }))
+    if (late()) return
     const name = place.split("/").pop()!, more = /^\*\d+$/.test(name)
     open({
       title: !place ? "Overview" : more ? "More parts" : name, url: place ? "?in=" + encodeURIComponent(place) : "", nodes: r.nodes, links: r.links, layout: r.map ? "map" : "flow", lit: null, focus: null, panel: null, place, map: r.map,
@@ -187,15 +196,17 @@ export default function GraphPage({ repo }: { repo: string }) {
     open({ ...v, title: n.name, url: `?fn=${encodeURIComponent(`${n.file}:${n.line}`)}`, minor: false, focus: id, lit: null, path: undefined, panel: { kind: "function", id, line, note }})
   }, [amend, open])
 
-  const around = useCallback(async (id: number, near?: number, line?: number, also?: FnPanel["also"]) => {
-    const r = await get<Around>(at(repo, "graph/around", { id, keep: near ?? -1 })), n = r.nodes.find((x) => x.id === id)!
+  const around = useCallback(async (late: () => boolean, id: number, near?: number, line?: number, also?: FnPanel["also"]) => {
+    const r = await get<Around>(at(repo, "graph/around", { id, keep: near ?? -1 }))
+    if (late()) return
+    const n = r.nodes.find((x) => x.id === id)!
     open({ title: n.name, url: `?fn=${encodeURIComponent(`${n.file}:${n.line}`)}`, nodes: r.nodes, links: r.links, rest: behind(), layout: "around", centre: id, lit: r.why ? r.nodes.map((x) => x.id) : null, focus: id, panel: { kind: "function", id, line, also }, answer: past.current[now.current]?.answer, status: r.why ?? sides() })
   }, [open, repo])
   /** Flies to a function: within the picture when it is there, otherwise to a new one around it. */
   const goTo = useCallback((id: number, line?: number, near?: number) => {
     const n = nodes.current.get(id)
     if (n && !n.rest) select(id, line)
-    else void attempt(() => around(id, near, line))
+    else void attempt((late) => around(late, id, near, line))
   }, [around, attempt, select])
 
   const openLines = useCallback((path: string, start: number, end: number) => { const v = past.current[now.current]; open({ ...v, title: path.split("/").pop()!, minor: true, panel: { kind: "lines", path, start, end } }) }, [open])
@@ -249,9 +260,10 @@ export default function GraphPage({ repo }: { repo: string }) {
     if (first) q = `path from ${nodes.current.get(first.id)?.file ?? ""}:${nodes.current.get(first.id)?.line ?? ""} to ${q}`
     setPicking(null)
     if (model) return void askWritten(q)
-    return attempt(async () => {
+    return attempt(async (late) => {
       const v = past.current[now.current], focus = v?.focus ?? null
       const r = await post<Direct | Missing | { type: "ask" }>(at(repo, "graph/query"), { q, focus })
+      if (late()) return
       if (r.type === "ask") { if (now.current < 0) await openPlace(""); return void askWritten(q) }
       const url = "?q=" + encodeURIComponent(q)
       if (r.type === "answer" && r.kind === "function") {
@@ -269,8 +281,9 @@ export default function GraphPage({ repo }: { repo: string }) {
 
   /** The same picture, now about this function; the panel follows when it shows a function. */
   const about = (v: View, id: number): Partial<View> => ({ minor: v.panel?.kind !== "function" || v.panel.id === id, focus: id, lit: null, path: undefined, ...(v.panel?.kind === "function" && v.panel.id !== id && { title: nodes.current.get(id)?.name ?? v.title, panel: { kind: "function", id } }) })
-  const expand = useCallback((id: number, way: "out" | "in") => attempt(async () => {
+  const expand = useCallback((id: number, way: "out" | "in") => attempt(async (late) => {
     const v = past.current[now.current], r = await post<GraphPart & { left: number }>(at(repo, "graph/expand"), { id, way, have: v.nodes.filter((n) => n.place === undefined && nodes.current.has(n.id)).map((n) => n.id) })
+    if (late()) return
     const have = new Set(v.nodes.filter((n) => nodes.current.has(n.id)).map((n) => n.id)), seen = new Set(v.links.map(key)), fresh = r.nodes.filter((n) => !have.has(n.id))
     if (!fresh.length) { const name = nodes.current.get(id)?.name; return void toast(way === "out" ? `Every function ${name} calls is already shown.` : `Every caller of ${name} is already shown.`) }
     open({ ...v, ...about(v, id), grown: true, nodes: [...v.nodes.filter((n) => nodes.current.has(n.id)), ...fresh], links: [...v.links, ...r.links.filter((l) => !seen.has(key(l)))], status: r.left ? `${r.left} more are listed in the panel` : v.status })
@@ -338,7 +351,7 @@ export default function GraphPage({ repo }: { repo: string }) {
   }, [ask, openPlace])
   useEffect(() => {
     const v = (location.state as { v?: number } | null)?.v
-    if (v !== undefined && past.current[v] && same(past.current[v].url, location.search)) { if (v !== now.current) { now.current = v; setPicking(null); paint(past.current[v]); redraw() } return }
+    if (v !== undefined && past.current[v] && same(past.current[v].url, location.search)) { if (v !== now.current) { turn.current++; now.current = v; setPicking(null); paint(past.current[v]); redraw() } return }
     if (v !== undefined || now.current < 0) { past.current = []; now.current = -1 }
     load()
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -395,7 +408,7 @@ export default function GraphPage({ repo }: { repo: string }) {
   const p = view?.panel, entry = p?.kind === "answer" ? answers.current[p.id] : undefined
   const back = view?.answer !== undefined && p?.kind !== "answer" ? (() => { for (let i = now.current; i >= 0; i--) { const x = past.current[i].panel; if (x?.kind === "answer" && x.id === view.answer) return () => jump(i) } })() : undefined
   const names = useMemo(() => labels(legend.map(([m]) => m)), [legend])
-  const bar = <AskBar repo={repo} input={input} busy={busy > 0} picking={picking?.name ?? null} cancel={() => setPicking(null)} ask={(q) => void ask(q)} go={(s) => (picking ? void ask(`${s.file}:${s.line}`) : void attempt(() => around(s.id!)))} />
+  const bar = <AskBar repo={repo} input={input} busy={busy > 0} picking={picking?.name ?? null} cancel={() => setPicking(null)} ask={(q) => void ask(q)} go={(s) => (picking ? void ask(`${s.file}:${s.line}`) : void attempt((late) => around(late, s.id!)))} />
   const ghost = "bg-background"
   return (
     <>

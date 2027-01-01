@@ -63,6 +63,12 @@ try {
   // --- nothing found still leads on
   const had = (await shown()).length; await b.ask("zzqqxx"); await until("/^Nothing here is called/.test(document.querySelector('aside h2')?.innerText??'')", "a name that does not exist"); await settle(); must((await shown()).length === had, "the graph stays as it was"); await shot("8-nothing")
 
+  // --- two questions in quick succession: the newest wins, however late the older answer is
+  const ask0 = `how many functions call ${target}`, ask1 = `what does ${pick} call`
+  await js(`(()=>{const f=window.__fetch=window.fetch;window.fetch=async(u,o)=>{const slow=typeof o?.body==='string'&&o.body.includes(${JSON.stringify(ask0)});const r=await f(u,o);if(slow)await new Promise(r=>setTimeout(r,1500));return r}})()`)
+  await b.ask(ask0); await sleep(150); await b.ask(ask1); await title(`What ${pick} calls`); await sleep(2200); must((await b.title()) === `What ${pick} calls`, "an older answer replaced the newer one"); await trail(`What ${pick} calls`)
+  await b.ask(ask0); await sleep(150); await click("header button", "Overview"); await until("new URLSearchParams(location.search).toString()===''", "overview after a pending question"); await sleep(2000); await trail("Overview"); await js("window.fetch=window.__fetch"); ok("the newest question wins")
+
   // --- there and back again
   const before = await b.trail(); for (let i = 0; i < 3; i++) { await click("header button", "Back"); await sleep(350) } await settle(); const earlier = await b.title()
   for (let i = 0; i < 3; i++) { await click("header button", "Forward"); await sleep(350) } await settle(); must(JSON.stringify(await b.trail()) === JSON.stringify(before), "forward returns to the same steps"); ok(`back three steps to "${earlier}", and forward again`)
