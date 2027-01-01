@@ -10,4 +10,4 @@ if ! command -v gcc >/dev/null && ! command -v clang >/dev/null; then
   esac
 fi
 cd indexer && go build -o "../bin/atlas-index$(go env GOEXE)" . && echo "built bin/atlas-index$(go env GOEXE)"
-cd ../web && npm ci --silent && npm run build --silent >/dev/null && echo "built the web interface"
+if command -v npm >/dev/null; then cd ../web && npm ci --silent && npm run build --silent >/dev/null && echo "built the web interface"; else echo "npm not found: using the included web interface"; fi

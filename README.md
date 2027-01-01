@@ -12,13 +12,15 @@ Supports Go, Python, JavaScript, TypeScript, Java and Rust. Code is read, never 
 
 ## Setup
 
-Needs Docker, Go 1.27+, Node 22+, Python 3.12+, [uv](https://docs.astral.sh/uv/) and Git. On Windows, run the commands in Git Bash. A C compiler is optional: zig from the Python environment is used when there is none.
+Needs Docker, Go 1.27+, Python 3.12+, [uv](https://docs.astral.sh/uv/) and Git. On Windows, run the commands in Git Bash. A C compiler is optional: zig from the Python environment is used when there is none.
 
 ```bash
 uv venv --python 3.12 && uv pip install -e ".[dev]"
-bash build.sh            # indexer and web interface; the first build takes a few minutes
+bash build.sh            # the indexer; the first build takes a few minutes
 .venv/bin/atlas serve    # .venv/Scripts/atlas on Windows
 ```
+
+The built web interface is included. With Node 22+ installed, `build.sh` rebuilds it from `web/`.
 
 `atlas serve` starts the database (Neo4j in Docker, ports 7475 and 7688) and opens http://127.0.0.1:8200.
 

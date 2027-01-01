@@ -9,5 +9,4 @@ __pycache__/
 .env
 *.env
 *.egg-info/
-/atlas/static/
 *.tsbuildinfo
